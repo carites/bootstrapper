@@ -1,7 +1,7 @@
 ---
 name: factory
 description: 'Run the software factory on GitHub issues, from a first idea to merged code. Use when the user types /factory run, /factory watch, /factory run <n>, or /factory followed by anything else (a new idea, a question, feedback on a job, a feature). The session that runs it becomes the manager of every agent.'
-model: opus
+model: claude-opus-5-6
 ---
 
 # Factory
@@ -90,6 +90,11 @@ in a few lines what starts now, what waits and for what.
 **Run another pass each time an agent finishes or a merge ends.** It may have
 released jobs on `hold`.
 
+**When `ideas_on` in `config.json` is `github`**, GitHub Actions does **Idea** and
+**Plan** below: those issues show as `track`, and `job` refuses the steps here. When the
+user adds `idea` or `plan`, or has you add it, tell them that the run is on the
+repository's Actions page and that its result, or why it failed, comes on the issue.
+
 ## /factory run and /factory watch
 
 `run`: passes until nothing is running and nothing can start. Then print
@@ -152,6 +157,9 @@ plan while it was being revised: send that to `factory-product` too, each time i
 happens, so their edit isn't overwritten.
 
 ## Build a plan
+
+New (`-` in the job column, a plan made on GitHub or on another computer):
+`factory/bin/job create <n>` first.
 
 `factory/bin/job advance <id> building` reads the plan back from GitHub, with the
 user's edits, and makes an issue and a planned job for each work item. It can be
@@ -268,6 +276,14 @@ they mean, or whether it's an idea or a small feature, ask.
 - **Dropping something that waits** (an idea, a plan, a `planned`, `needs-info` or
   `needs-human` job): pass their reason verbatim on stdin to
   `factory/bin/job reject <n>`. Jobs that had it in `AFTER` need a new plan.
+- **Moving the first steps to GitHub Actions, or back**: run `factory/bin/actions on` or
+  `off`, show the change, and with their yes run the commands it prints. For `on`, then
+  run `factory/bin/actions check` and take them through what it lists, one step at a time,
+  until it ends with `Ready.` The Claude token is theirs to set, in a terminal of their
+  own: never ask for it, and never run `claude setup-token` or `gh secret set` for them.
+  If they aren't the only one with write access, first say that everyone who can push can
+  use that token. For a run that failed, read its comment on the issue, or
+  `gh run view <id> --log`.
 - **An answer to a `needs-info` question**: post it with `gh issue comment <n>`,
   then **/factory run <n>**.
 
@@ -285,7 +301,8 @@ what would stay, and ask whether to go ahead. On a yes, run it again with
 Never delete anything by hand, before or after: what the script leaves belongs
 to the user. It doesn't commit and doesn't touch GitHub. Offer to commit the
 removal, and to delete the factory's labels with `gh label delete`, which takes
-them off every issue.
+them off every issue, and its secret with `gh secret delete CLAUDE_CODE_OAUTH_TOKEN`
+if they had one for GitHub Actions.
 
 ## Guardrails
 

@@ -32,9 +32,17 @@ PLACEHOLDER = "factory:placeholder"  # in checks.sh until a new project has real
 # and what Claude Code may run. No job changes them, not even by adding a file, since
 # one next to a script can stand in for a module it imports.
 OWN = ("factory/bin/", "factory/lib/", CHECKS, "factory/config.json", "factory/dashboard.html",
-       "factory/installed.json", ".claude/agents/factory-", ".claude/skills/factory/", ".claude/settings")
+       "factory/installed.json", ".claude/agents/factory-", ".claude/skills/factory/", ".claude/settings",
+       ".github/workflows/factory.yml")
 MARKER = "<!-- factory -->"
 PLAN_MARKER = "<!-- factory:plan -->"
+
+# GitHub Actions can do an idea's steps up to the plan (factory/bin/actions). These
+# scripts then run on GitHub's machine, for the person who added the label.
+IN_ACTIONS = os.environ.get("GITHUB_ACTIONS") == "true"
+# True where those steps are someone else's: on a computer, when Actions does them.
+ELSEWHERE = CONFIG.get("ideas_on") == "github" and not IN_ACTIONS
+BOT = {"github-actions", "github-actions[bot]"}  # who Actions writes as, in gh's two APIs
 
 # Who can own a work item. Each is an agent, .claude/agents/factory-<role>.md.
 ROLES = ("architect", "engineer", "designer", "product")
@@ -44,6 +52,10 @@ SURFACES = {"ui", "security"}
 
 class Refused(Exception):
     pass
+
+
+class Failed(Refused):
+    """A command failed, so nothing an agent wrote is to blame."""
 
 
 def require(cond, msg):
@@ -63,7 +75,7 @@ def now():
 def run(cmd, cwd=REPO, check=True, stdin=None):
     res = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, input=stdin)
     if check and res.returncode != 0:
-        raise Refused(f"`{' '.join(cmd)}` failed: {(res.stderr or res.stdout).strip()}")
+        raise Failed(f"`{' '.join(cmd)}` failed: {(res.stderr or res.stdout).strip()}")
     return res
 
 
@@ -90,6 +102,8 @@ _operator = None
 def operator():
     """The GitHub user running the factory. Its comments carry MARKER."""
     global _operator
+    if IN_ACTIONS:
+        return os.environ["GITHUB_ACTOR"]
     if _operator is None:
         _operator = gh("api", "user", "--jq", ".login").strip()
     return _operator
@@ -301,8 +315,8 @@ def write_issue_md(job):
         quote(unix(issue["body"])),
     ]
     # The plan comment is left out: agents read the plan from the plan/ folder.
-    comments = [c for c in issue["comments"]
-                if c["author"]["login"] in trusted and PLAN_MARKER not in c["body"]]
+    comments = [c for c in issue["comments"] if PLAN_MARKER not in c["body"] and (
+                c["author"]["login"] in trusted or (c["author"]["login"] in BOT and c["body"].startswith(MARKER)))]
     if comments:
         lines += ["", "## Comments"]
         for c in comments:

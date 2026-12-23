@@ -2,7 +2,7 @@
 name: factory-architect
 description: 'The factory''s software architect. Reviews a plan''s architecture, and owns the jobs that set up or change the structure of the system: foundation, tooling, checks, shared contracts. Spawned only by the /factory manager.'
 tools: Read, Grep, Glob, Bash, Edit, Write, WebSearch, WebFetch
-model: opus
+model: claude-opus-5-6
 effort: high
 hooks:
   Stop:

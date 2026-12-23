@@ -61,12 +61,16 @@ FILES = [
     "factory/checks.sh",
     "factory/bin/job",
     "factory/bin/gate",
+    "factory/bin/actions",
     "factory/lib/core.py",
     "factory/lib/ideas.py",
     "factory/lib/jobs.py",
+    "factory/lib/workflow.yml",
     "factory/dashboard.html",
+    ".github/workflows/factory.yml",
     SELF,
 ]
+OPTIONAL = {".github/workflows/factory.yml"}  # only there when GitHub Actions does the first steps
 # Shared files the install adds one marked block to.
 BLOCKS = {
     "AGENTS.md": ("<!-- software-factory:start -->", "<!-- software-factory:end -->"),
@@ -142,7 +146,7 @@ def record(existed, ours, created):
     existed = sorted(set(existed) | set(previous["existed"]))
     files = {}
     for p in FILES:
-        if p in existed:
+        if p in existed or (p in OPTIONAL and not (REPO / p).exists()):
             continue
         if not is_plain(REPO / p):
             die(f"{p} is missing or a symlink; finish the install first")
@@ -409,8 +413,8 @@ def main():
             print(f"  - {what}: {e}")
     if args.yes:
         print("\nNothing was committed. Review with `git status`, then commit the removal."
-              "\nGitHub is untouched: issues, PRs, pushed factory/* branches and the factory's labels"
-              "\nare still there.")
+              "\nGitHub is untouched: issues, PRs, pushed factory/* branches, the factory's labels and its"
+              "\nClaude secret, if you set one, are still there.")
     else:
         print("\nNothing was removed. Run factory/bin/uninstall with the same options plus --yes to do it.")
     sys.exit(1 if failed else 0)

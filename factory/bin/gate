@@ -115,6 +115,8 @@ def hook():
     event = json.load(sys.stdin)
     if event.get("stop_hook_active"):
         sys.exit(0)  # one nudge per stop; the manager handles an owner that still isn't done
+    if "agent_transcript_path" not in event:
+        sys.exit(0)  # not a subagent: GitHub Actions runs the agent by itself, to review a plan
     with open(Path(event["agent_transcript_path"]).expanduser()) as f:
         content = json.loads(f.readline())["message"]["content"]
     prompt = content if isinstance(content, str) else " ".join(b.get("text", "") for b in content)

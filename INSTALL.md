@@ -34,6 +34,9 @@ git init && git symbolic-ref HEAD refs/heads/main
 gh repo create <name> --private --source .
 ```
 
+**A project with a `.github/workflows/factory.yml` of its own**: GitHub Actions mode
+needs that name. Tell the user, if they want that mode.
+
 **A project that already has another software factory** (there is a
 `.claude/agents/factory-loop.md`, a `.claude/agents/spec-writer.md` or a
 `factory/bin/route`): stop and tell the user. That is a separate product which uses
@@ -69,10 +72,12 @@ factory/config.json
 factory/checks.sh
 factory/bin/job
 factory/bin/gate
+factory/bin/actions
 factory/bin/uninstall
 factory/lib/core.py
 factory/lib/ideas.py
 factory/lib/jobs.py
+factory/lib/workflow.yml
 factory/dashboard.html
 ```
 
@@ -85,7 +90,7 @@ for f in <the paths above>; do
     *)     cp "$SRC/$f" "$f" ;;
   esac
 done
-chmod +x factory/checks.sh factory/bin/job factory/bin/gate factory/bin/uninstall
+chmod +x factory/checks.sh factory/bin/job factory/bin/gate factory/bin/actions factory/bin/uninstall
 ```
 
 Don't copy anything else: `README.md`, `DESIGN.md`, `INSTALL.md`, `LICENSE` and
@@ -194,6 +199,30 @@ gh label create factory:needs-info --color FBCA04 --description "The factory ask
 gh label create factory:needs-human --color D93F0B --description "The factory needs a human decision on the PR"
 ```
 
+**Where the first steps run.** Ask the user, and wait for the answer:
+
+> Ideas can be structured and planned **on your computer**, while `/factory watch` is
+> running, or **on GitHub Actions**, at any time and also from your phone. GitHub needs
+> one secret that you set yourself: a token of your Claude subscription, or an API key.
+> In a private repository the runs also use your included Actions minutes. Building
+> happens on your computer either way. You can change this later.
+
+- *On your computer*, or no preference: nothing to do.
+- *On GitHub Actions*:
+  1. A workflow in any branch can read the secret, so everyone who can push to the
+     repository could use the user's Claude token. If the user isn't alone there, say so
+     and let them decide.
+  2. Show them what is coming, so they know their part:
+
+     > 1. I add the workflow and push it with the rest of the install, when you say yes.
+     > 2. You run two commands in a terminal of your own, to give GitHub a Claude token.
+     > 3. I check that everything is in place.
+     > 4. You label an issue `idea` and we watch the first run.
+
+  3. With the labels in `config.json` final, run `factory/bin/actions on`. It writes
+     `.github/workflows/factory.yml` and sets `ideas_on` in `config.json`. Both get
+     committed with the rest. The other steps come after the push, in step 5.
+
 ## 3. Verify
 
 1. *Existing project*: in the project root, `bash factory/checks.sh` exits 0. If it
@@ -241,10 +270,43 @@ message and show the user the diff. Ask before pushing: the install must be on
 `origin/<base_branch>` before the first run, since every job branches from there.
 Once it is pushed, `factory/bin/job queue` must run without an error.
 
+**If the user chose GitHub Actions, the install isn't finished yet.** Take them through
+these steps one at a time, and wait for each to be done before the next:
+
+1. **The push.** If GitHub refuses it for lack of the `workflow` scope, ask them to run
+   `gh auth refresh -s workflow` in a terminal, and push again.
+2. **What is missing.** Run `factory/bin/actions check`. Do what you can of what it
+   lists; only the sign-in should be left.
+3. **The sign-in, which is theirs to do.** Send them this, with the folder filled in:
+
+   > Open a terminal of your own (not this chat: the token works like a password) and run:
+   >
+   > ```bash
+   > cd <the project's folder>
+   > claude setup-token                        # opens the browser, then prints a token
+   > gh secret set CLAUDE_CODE_OAUTH_TOKEN     # paste the token when it asks
+   > ```
+   >
+   > Copy the whole token, even if it wraps onto a second line. To pay per use with an
+   > API key instead, run only `gh secret set ANTHROPIC_API_KEY`. Tell me when it's done.
+
+   Never ask for the token and never run these for them. If they paste it in the chat,
+   tell them to make a new one: what is in a chat isn't secret any more.
+4. **The check.** Run `factory/bin/actions check` again, until it ends with `Ready.` It
+   sees that the secret exists, not that it works: only a run shows that.
+5. **The first run.** Offer to try it with an idea of theirs; don't make one up. When the
+   issue has the label `idea`, `gh run list --workflow factory.yml --limit 1` shows the
+   run. When it ends, the structured idea is the issue's text. If it failed, the reason
+   is in a comment on the issue: fix it with them and add the label again.
+6. **For later.** Tell them that the token lasts a year, that a failed run always says
+   why on the issue, and that the whole guide is in the Bootstrapper's README, under
+   "Set up GitHub Actions mode": <https://github.com/carites/bootstrapper#set-up-github-actions-mode-step-by-step>.
+
 Then tell the user, in a few lines:
 
-- Run `/model opus`, then `/factory watch`. The session has to stay open; when it
-  is closed, labels simply wait.
+- Run `/model claude-opus-5-6`, then `/factory watch`. The session has to stay open; when it
+  is closed, labels simply wait. In GitHub Actions mode `idea` and `plan` don't need
+  it, `build` and `factory` do.
 - **To start something new**: open an issue with the idea in a few words and label
   it `idea`, or type `/factory` and the idea. Edit what comes back, label it
   `plan`, edit the plan, label it `build`.

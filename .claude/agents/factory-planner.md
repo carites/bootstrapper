@@ -2,7 +2,7 @@
 name: factory-planner
 description: 'Turns an idea the user approved into a plan the factory can build, in five sections, before the team reviews it. Writes plan/*.md. Spawned only by the /factory manager.'
 tools: Read, Grep, Glob, Bash, Write, Edit, WebSearch, WebFetch
-model: opus
+model: claude-opus-5-6
 effort: high
 ---
 

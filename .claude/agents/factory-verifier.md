@@ -2,7 +2,7 @@
 name: factory-verifier
 description: 'Independent verifier for one factory job. Judges a gated branch in a fresh context (correctness, security, UX, UI, as the change needs) and decides APPROVE, CHANGES or ESCALATE in round-N/review.md. Spawned only by the /factory manager.'
 tools: Read, Grep, Glob, Bash, Write
-model: opus
+model: claude-opus-5-6
 effort: high
 ---
 

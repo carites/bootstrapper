@@ -2,7 +2,7 @@
 name: factory-engineer
 description: 'The factory''s software engineer. Reviews how a plan will be built and tested, and owns the jobs that build features, fixes, data and logic. Spawned only by the /factory manager.'
 tools: Read, Grep, Glob, Bash, Edit, Write, WebSearch, WebFetch
-model: opus
+model: claude-opus-5-6
 effort: medium
 hooks:
   Stop:

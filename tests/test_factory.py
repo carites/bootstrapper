@@ -38,7 +38,7 @@ class Factory(unittest.TestCase):
         gh = self.tmp / "gh"
         gh.mkdir()
         self.env = {**os.environ, "PATH": f"{SRC}/tests/bin:{os.environ['PATH']}", "FAKE_GH": str(gh),
-                    "CLAUDE_CONFIG_DIR": str(self.tmp / "claude"),
+                    "CLAUDE_CONFIG_DIR": str(self.tmp / "claude"), "GITHUB_ACTIONS": "",
                     "GIT_AUTHOR_NAME": "me", "GIT_AUTHOR_EMAIL": "me@example.com",
                     "GIT_COMMITTER_NAME": "me", "GIT_COMMITTER_EMAIL": "me@example.com"}
         self.state = gh / "state.json"
@@ -203,7 +203,7 @@ class NewProject(Factory):
         # Approving a plan that doesn't exist goes nowhere
         self.add_label(n, "build")
         self.assertIn("no plan yet", self.queue()[n][3])
-        self.refused("not a legal transition", "advance", job_id, "building")
+        self.refused("no plan yet", "advance", job_id, "building")
         self.db(lambda db: db["issues"][str(n)].update(labels=[{"name": "factory:your-turn"}]))
 
         # The user's edits reach the planner
@@ -326,6 +326,45 @@ class NewProject(Factory):
         self.job("advance", job_id, "building")
         self.assertEqual(self.read(job_id)["items"]["1"], made)
         self.assertEqual(self.db()["next"], made + 3)
+
+    def test_a_plan_whose_idea_changed_cannot_be_built(self):
+        n = self.open_issue("x", "y", "plan")
+        job_id = self.plan(n)
+        self.edit_plan(n, "The design.", "The design, in green.")
+        self.add_label(n, "idea")
+        self.job("advance", job_id, "idea")
+        time.sleep(0.02)
+        (self.dir(job_id) / "idea.md").write_text("# T\n\nSomething else.\n")
+        self.job("advance", job_id, "idea-ready")
+        self.assertIn("The idea changed after this plan", self.plan_comment(n)["body"])
+        self.add_label(n, "build")
+        self.assertIn("its idea changed after the plan", self.queue()[n][3])
+        self.refused("its idea changed after the plan", "advance", job_id, "building")
+        self.db(lambda db: db["issues"][str(n)].update(labels=[{"name": "plan"}]))
+        self.job("advance", job_id, "planning")
+        self.assertIn("in green", (self.dir(job_id) / "plan/design.md").read_text())
+        self.job("advance", job_id, "team")
+        self.review(job_id, "architect", "engineer", "designer", "product")
+        self.job("advance", job_id, "plan-ready")
+        self.assertNotIn("The idea changed", self.plan_comment(n)["body"])
+        self.add_label(n, "build")
+        self.assertEqual(self.queue()[n][0], "build")
+
+    def test_another_computer_can_build_the_plan(self):
+        n = self.open_issue("x", "my words", "plan")
+        job_id = self.plan(n)
+        self.edit_plan(n, "Build Orders.", "Build Orders with a note.")
+        shutil.rmtree(self.repo / "factory/jobs")
+        self.db(lambda db: db["issues"][str(n)]["comments"].append(  # anyone can post one of these
+            {"id": 1, "body": "<!-- factory:plan -->\nmine", "author": {"login": "stranger"}, "createdAt": ""}))
+        self.db(lambda db: db["issues"][str(n)]["comments"].__setitem__(slice(0, 0), [  # more than one page of them
+            {"id": 100 + i, "body": "hm", "author": {"login": "me"}, "createdAt": ""} for i in range(120)]))
+        self.add_label(n, "build")
+        self.assertEqual(self.queue()[n][:3], ("build", "-", "-"))
+        self.assertEqual(self.job("create", str(n)), job_id)
+        self.assertEqual(self.read(job_id)["stage"], "plan-ready")
+        self.job("advance", job_id, "building")
+        self.assertIn("with a note", self.db()["issues"][str(self.read(job_id)["items"]["3"])]["body"])
 
     def test_a_build_label_from_before_the_plan_approves_nothing(self):
         n = self.open_issue("x", "y", "plan")
@@ -617,6 +656,8 @@ class ExistingProject(Factory):
         self.assertEqual(hook(header), 2)
         self.assertEqual(hook(header, stop_hook_active=True), 0)
         self.assertEqual(hook("Something else"), 0)
+        # On GitHub Actions the agent is the session itself
+        self.assertEqual(self.sh("factory/bin/gate", "--hook", stdin='{"transcript_path": "x"}').returncode, 0)
 
     def test_wait_wakes_for_new_work_only(self):
         n = self.open_issue("a", "", "factory")
@@ -648,14 +689,248 @@ class ExistingProject(Factory):
         self.assertEqual({p.name for p in self.repo.iterdir()}, {".git"})
 
 
+class OnGitHub(Factory):
+    """The first steps done by GitHub Actions, with tests/bin/claude as the agents."""
+
+    def setUp(self):
+        super().setUp()
+        (self.tmp / "gh/work.md").write_text(WORK)
+        self.cloud = {"GITHUB_ACTIONS": "true", "GITHUB_ACTOR": "me", "GH_TOKEN": "gh-token", "ACTIONS_X": "x",
+                      "CLAUDE_CODE_OAUTH_TOKEN": "claude-token", "ANTHROPIC_API_KEY": "", "GITHUB_RUN_ID": "7",
+                      "GITHUB_SERVER_URL": "https://github.com", "GITHUB_REPOSITORY": "me/x",
+                      "GITHUB_STEP_SUMMARY": str(self.tmp / "summary.md")}
+        self.sh("factory/bin/actions", "on")
+        self.push("Actions")
+
+    def push(self, message):
+        self.sh("git", "add", "-A")
+        self.sh("git", "commit", "-qm", message)
+        self.sh("git", "push", "-q")
+
+    def actions(self, *args, ok=True, **env):
+        """One run on GitHub: a fresh checkout that is gone afterwards."""
+        tree = self.tmp / "runner"
+        self.sh("git", "clone", "-q", "--depth", "1", "-b", "main", f"file://{self.tmp}/gh/origin.git", str(tree),
+                cwd=self.tmp)
+        try:
+            res = subprocess.run(["factory/bin/actions", *map(str, args)], cwd=tree, capture_output=True, text=True,
+                                 env={**self.env, **self.cloud, **env})
+        finally:
+            shutil.rmtree(tree)
+        self.assertNotIn("Traceback", res.stderr)
+        self.assertEqual(res.returncode == 0, ok, res.stdout + res.stderr)
+        return res.stdout + res.stderr
+
+    def calls(self):
+        log = self.tmp / "gh/claude.jsonl"
+        return [json.loads(l) for l in log.read_text().splitlines()] if log.exists() else []
+
+    def script(self, code):
+        (self.tmp / "gh/claude-script.py").write_text(code)
+
+    def comments(self, n):
+        return [c["body"] for c in self.db()["issues"][str(n)]["comments"]]
+
+    def test_from_idea_to_items(self):
+        n = self.open_issue("bakery", "orders for my bakery", "idea")
+        self.assertEqual(self.queue()[n][0], "track")
+        self.refused("GitHub Actions does this step", "create", str(n))
+        self.actions("run", n)
+        issue = self.db()["issues"][str(n)]
+        self.assertEqual((issue["title"], self.labels(n)), ("Bakery orders", {"factory:your-turn"}))
+        self.assertIn("orders for my bakery", issue["body"])
+        self.assertIn("nothing for this run", self.actions("run", n))
+
+        # A second round keeps the user's first words, though nothing was stored
+        self.add_label(n, "idea")
+        self.actions("run", n)
+        self.assertEqual(self.db()["issues"][str(n)]["body"].count("orders for my bakery"), 1)
+
+        self.add_label(n, "plan")
+        self.actions("run", n)
+        self.assertEqual(self.labels(n), {"factory:your-turn"})
+        self.assertEqual([c["role"] for c in self.calls()][:3], ["creator", "creator", "planner"])
+        self.assertEqual({c["role"] for c in self.calls()[3:6]}, {"architect", "engineer", "designer"})
+        self.assertEqual([c["role"] for c in self.calls()[6:]], ["product"])
+        self.assertIn("Write the plan.", self.calls()[2]["prompt"])
+        self.assertIn("**product**: 0.0 min, $0.50", (self.tmp / "summary.md").read_text())
+
+        # The user edits it and has it revised, in the same comment
+        self.edit_plan(n, "The design.", "The design, in green.")
+        self.add_label(n, "plan")
+        self.script("""
+if role == "planner":
+    assert "in green" in (folder / "plan/design.md").read_text()
+    reply("kept it")
+""")
+        self.actions("run", n)
+        self.assertIn("Revise the plan.", self.calls()[7]["prompt"])
+        self.assertEqual(sum("<!-- factory:plan -->" in c for c in self.comments(n)), 1)
+        self.assertIn("in green", self.plan_comment(n)["body"])
+
+        # The computer builds it, never having seen the issue
+        self.assertFalse(list((self.repo / "factory/jobs").glob("0*")))
+        self.add_label(n, "build")
+        self.assertEqual(self.queue()[n][:3], ("build", "-", "-"))
+        job_id = self.job("create", str(n))
+        self.job("advance", job_id, "building")
+        self.assertEqual(len(self.read(job_id)["items"]), 4)
+        self.assertIn("orders for my bakery", (self.dir(job_id) / "original.md").read_text())
+
+    def test_what_the_agents_get(self):
+        n = self.open_issue("x", "y", "plan")
+        self.actions("run", n, ANTHROPIC_API_KEY="key")
+        for c in self.calls():
+            flag = lambda name: c["args"][c["args"].index(name) + 1]
+            self.assertNotIn("Bash", flag("--tools"))
+            self.assertEqual(flag("--permission-mode"), "dontAsk")
+            self.assertRegex(flag("--allowedTools"), r"^Edit\(//.+/factory/jobs/001-x/\*\*\)$")
+            self.assertFalse({"GH_TOKEN", "ACTIONS_X", "GIT_CONFIG_COUNT", "ANTHROPIC_API_KEY"} & set(c["env"]))
+            self.assertIn("CLAUDE_CODE_OAUTH_TOKEN", c["env"])
+        self.assertEqual([c["args"][c["args"].index("--effort") + 1] for c in self.calls() if c["role"] == "engineer"],
+                         ["medium"])
+
+    def test_idea_and_plan_together(self):
+        n = self.open_issue("x", "y", "idea", "plan")
+        self.actions("run", n)
+        self.assertEqual([c["role"] for c in self.calls()][:2], ["creator", "planner"])
+        self.assertTrue(self.plan_comment(n))
+        self.assertEqual(self.labels(n), {"factory:your-turn"})
+
+    def test_what_the_script_refuses_goes_back_to_the_agent(self):
+        n = self.open_issue("x", "y", "plan")
+        self.script("""
+if role == "planner" and len(calls) == 1:
+    (root / "good.md").write_text((root / "work.md").read_text())
+    (root / "work.md").write_text("# Work items")
+elif role == "planner":
+    assert flag("--resume") == "s-planner" and "no work items" in prompt
+    (root / "work.md").write_text((root / "good.md").read_text())
+if role == "engineer" and sum(c["role"] == role for c in calls) == 1:
+    reply("forgot the note")
+""")
+        self.actions("run", n)
+        self.assertTrue(self.plan_comment(n))
+        self.assertEqual(sum(c["role"] == "engineer" for c in self.calls()), 2)
+
+    def test_an_edit_during_the_run_is_worked_in(self):
+        n = self.open_issue("x", "Bread.", "idea")
+        self.script(f"""
+if len(calls) == 1:
+    (folder / "idea.md").write_text("# T\\n\\nBread.\\n")
+    state = json.loads((root / "state.json").read_text())
+    state["issues"]["{n}"]["body"] += " And cakes."
+    (root / "state.json").write_text(json.dumps(state))
+    reply("done")
+assert "And cakes." in (folder / "edits-idea-1.diff").read_text()
+(folder / "idea.md").write_text("# T\\n\\nBread and cakes.\\n")
+reply("done")
+""")
+        self.actions("run", n)
+        self.assertIn("Bread and cakes.", self.db()["issues"][str(n)]["body"])
+
+    def test_a_failure_is_told_on_the_issue(self):
+        n = self.open_issue("x", "y", "idea")
+        self.assertIn("no secret", self.actions("run", n, ok=False, CLAUDE_CODE_OAUTH_TOKEN=""))
+        self.assertIn("claude setup-token", self.comments(n)[0])
+        self.assertIn("https://github.com/me/x/actions/runs/7", self.comments(n)[0])
+        self.assertEqual(self.labels(n), {"factory:your-turn"})
+        self.actions("stopped", n)  # it has already said why
+        self.assertEqual(len(self.comments(n)), 1)
+
+        self.add_label(n, "idea")
+        self.script('reply("Failed to authenticate. API Error: 401", is_error=True, api_error_status=401)')
+        self.actions("run", n, ok=False)
+        self.assertIn("The creator couldn't run: Failed to authenticate", self.comments(n)[1])
+        self.assertIn("claude setup-token", self.comments(n)[1])
+        self.assertEqual(self.db()["issues"][str(n)]["body"], "y")
+
+        self.add_label(n, "idea")
+        self.actions("stopped", n)
+        self.assertIn("cut off", self.comments(n)[2])
+        self.assertEqual(self.labels(n), {"factory:your-turn"})
+
+    def test_only_people_who_may_label_give_orders(self):
+        n = self.open_issue("x", "y", "idea")
+        self.assertIn("isn't an order", self.actions("run", n, GITHUB_ACTOR="stranger"))
+        self.assertEqual(self.calls(), [])
+        self.db(lambda db: db.update(roles={"helper": "triage"}))
+        self.actions("run", n, GITHUB_ACTOR="helper")
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_a_feature_that_needs_a_plan(self):
+        n = self.open_issue("rewrite", "all of it", "factory")
+        j = self.job("create", str(n))
+        (self.dir(j) / "intake.md").write_text(
+            "DECISION: PLAN\nOWNER: engineer\nRISK: low\nSURFACES: none\nRESCOPED: no\nTOUCHES: none\nAFTER: none\n\n"
+            "## Summary\n- big\n")
+        self.assertIn("idea-ready", self.job("advance", j, "planning"))
+        self.assertEqual((self.labels(n), self.queue()[n][0]), ({"plan"}, "track"))
+        self.actions("run", n)
+        self.assertEqual(self.queue()[n][0], "wait")
+        self.add_label(n, "build")
+        self.assertEqual(self.queue()[n][0], "build")
+        self.job("advance", j, "building")
+        self.assertEqual(len(self.read(j)["items"]), 4)
+
+    def test_check_and_switch(self):
+        check = lambda: self.sh("factory/bin/actions", "check", ok=False)
+        res = check()
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(res.stdout.count("TODO"), 1)
+        self.assertIn("gh secret set CLAUDE_CODE_OAUTH_TOKEN", res.stdout)
+        self.db(lambda db: db.update(secrets=["CLAUDE_CODE_OAUTH_TOKEN"]))
+        self.assertIn("Ready.", check().stdout)
+
+        # A renamed label has to reach the workflow
+        config = self.repo / "factory/config.json"
+        config.write_text(config.read_text().replace('"idea": "idea"', '"idea": "my idea"'))
+        self.push("Rename")
+        out = check().stdout
+        self.assertIn("TODO  the workflow is on origin/main", out)
+        self.assertRegex(out, r"TODO  the factory's labels exist\n.+: my idea\.")
+        self.assertIn("git add .github/workflows/factory.yml factory/config.json factory/installed.json",
+                      self.sh("factory/bin/actions", "on").stdout)
+        self.assertIn("label.name == 'my idea'", (self.repo / ".github/workflows/factory.yml").read_text())
+
+        self.sh("factory/bin/actions", "off")
+        self.assertFalse((self.repo / ".github/workflows/factory.yml").exists())
+        self.assertIn('"ideas_on": "computer"', config.read_text())
+        n = self.open_issue("x", "y", "plan")
+        self.assertEqual(self.queue()[n][0], "plan")
+        self.assertIn("ideas_on: computer", (self.push("Off"), self.actions("run", n))[1])
+
+    def test_uninstall_knows_the_workflow(self):
+        self.sh("factory/bin/uninstall", "--yes")
+        self.assertEqual({p.name for p in self.repo.iterdir()}, {".git"})
+
+    def test_a_workflow_of_the_project_is_left_alone(self):
+        flow = self.repo / ".github/workflows/factory.yml"
+        flow.write_text("name: Build the factory floor\n")
+        for way in ("on", "off"):
+            self.assertIn("isn't the factory's", self.sh("factory/bin/actions", way, ok=False).stderr)
+
+
+class Install(unittest.TestCase):
+    def test_the_guide_the_uninstaller_and_the_files_agree(self):
+        guide = re.search(r"unchanged:\n\n```\n(.*?)```", (SRC / "INSTALL.md").read_text(), re.S)[1].split()
+        code = (SRC / "factory/bin/uninstall").read_text()
+        known = re.findall(r'"(.+?)"', re.search(r"FILES = \[(.*?)\n\]", code, re.S)[1]) + ["factory/bin/uninstall"]
+        there = [str(p.relative_to(SRC)) for d in (".claude", "factory") for p in (SRC / d).rglob("*") if p.is_file()]
+        self.assertEqual(sorted(guide), sorted(there))
+        self.assertEqual(sorted(known), sorted([*there, ".github/workflows/factory.yml"]))
+
+
 class Agents(unittest.TestCase):
     def test_every_agent_sets_its_own_model_and_effort(self):
-        """Without `effort` an agent runs at whatever level the user's session is on."""
+        """Without `effort` an agent runs at whatever level the user's session is on. An alias
+        like `opus` can mean an older model than the newest, and has no price in config.json."""
+        prices = json.loads((SRC / "factory/config.json").read_text())["prices_usd_per_mtok"]
         files = sorted((SRC / ".claude/agents").glob("factory-*.md"))
         self.assertEqual(len(files), 7)
         for f in files:
             top = f.read_text().split("---\n")[1]
-            self.assertRegex(top, r"(?m)^model: \w+$", f.name)
+            self.assertIn(re.search(r"(?m)^model: (.+)$", top)[1], prices, f.name)
             self.assertRegex(top, r"(?m)^effort: (low|medium|high|xhigh|max)$", f.name)
 
 

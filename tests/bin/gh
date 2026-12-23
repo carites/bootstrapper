@@ -37,10 +37,14 @@ def tick():
     return f"2026-01-01T{db['clock'] // 3600:02d}:{db['clock'] // 60 % 60:02d}:{db['clock'] % 60:02d}Z"
 
 
+ACTIONS = os.environ.get("GITHUB_ACTIONS") == "true"  # there gh is a bot, which `gh api user` refuses
+
+
 def add_comment(number, body):
     if len(body) > 65536:
         bad("body is too long")
-    c = {"id": 9000 + tick_id(), "body": body, "author": {"login": "me"}, "createdAt": tick()}
+    c = {"id": 9000 + tick_id(), "body": body, "author": {"login": "github-actions" if ACTIONS else "me"},
+         "createdAt": tick()}
     db["issues"][str(number)]["comments"].append(c)
     return c
 
@@ -56,14 +60,33 @@ def issue(n):
 
 args = sys.argv[1:]
 if args[:2] == ["api", "user"]:
-    out("me")
+    bad("HTTP 403") if ACTIONS else out("me")
+if args[:2] == ["secret", "list"]:
+    out([{"name": n} for n in db.get("secrets", [])])
+if args[:2] == ["label", "list"]:
+    out([{"name": n} for n in db["labels"]])
+if args[:2] == ["repo", "view"]:
+    out("https://github.com/me/x")
 if args[0] == "api":
     path = args[1].removeprefix("repos/{owner}/{repo}/")
     ap = argparse.ArgumentParser()
     ap.add_argument("--method", default="GET")
     ap.add_argument("--input")
     ap.add_argument("-F")
+    ap.add_argument("--jq")
     o = ap.parse_args(args[2:])
+    if m := re.fullmatch(r"collaborators/(.+)/permission", path):
+        role = db.get("roles", {}).get(m[1], "admin" if m[1] == "me" else "read")
+        out({"permission": {"triage": "read", "maintain": "write"}.get(role, role), "role_name": role})
+    if path == "actions/permissions":
+        out(str(db.get("actions", True)).lower())
+    if path == "actions/organization-secrets":
+        bad("HTTP 422")
+    if m := re.fullmatch(r"issues/(\d+)/comments\?per_page=100&page=(\d+)", path):
+        page = db["issues"][m[1]]["comments"][100 * int(m[2]) - 100:100 * int(m[2])]
+        rest = {"github-actions": "github-actions[bot]"}  # REST spells the bot's name differently
+        out([{"id": c["id"], "body": c["body"], "user": {"login": rest.get(c["author"]["login"], c["author"]["login"])}}
+             for c in page])
     if m := re.fullmatch(r"issues/comments/(\d+)", path):
         c = next((c for i in db["issues"].values() for c in i["comments"] if c["id"] == int(m[1])), None)
         if not c:

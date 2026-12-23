@@ -2,7 +2,7 @@
 name: factory-designer
 description: 'The factory''s product designer. Reviews a plan''s flows, look and components, and owns the jobs whose point is the interface: tokens, shared components, key screens. Spawned only by the /factory manager.'
 tools: Read, Grep, Glob, Bash, Edit, Write, WebSearch, WebFetch
-model: opus
+model: claude-opus-5-6
 effort: medium
 hooks:
   Stop:

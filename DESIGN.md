@@ -84,19 +84,33 @@ still look empty when the third feature is planned.
 something new, which wakes the session. It compares with what the manager last saw,
 so it doesn't wake for the same thing twice, and it stops when its session does.
 
+**The first steps can run on GitHub, the build can't.** Structuring and planning read the
+project and end as text on an issue. What the next step needs is all there: the idea in
+the issue's body, with the user's first words at the bottom, and the plan in one
+comment. So `build` starts from the issue alone, whoever planned it. Building is
+different: it compares every running job, keeps an owner's memory between rounds, opens
+the app in a browser and merges.
+
+On GitHub no model takes the manager's place. The order of these steps is fixed, so a
+script starts each agent with `claude -p` and calls the same functions as `job advance`.
+The agents get neither a shell nor GitHub's token, because they read text from an issue
+while the run holds two secrets. The plan comment counts only when the factory or the
+person running it wrote it, since anyone can comment on a public repository. And a plan
+is marked when its idea is rewritten later, so that it can't be approved by mistake.
+
 **Someone looks at the whole.** Each PR is verified alone. When all are in, the
 product manager uses the result against the idea's own success criteria. It
 reports gaps and doesn't act on them: opening more work is your decision.
 
 ## Trade-offs
 
-- **It runs only while Claude Code is open.** That keeps it on your plan and your
-  credentials out of the repo. Everything the user touches is already on GitHub, so
-  the two front stages could move to GitHub Actions later.
+- **It builds only while Claude Code is open.** That keeps the build on your plan and
+  its credentials out of the repo. By default this goes for the first steps too:
+  running them on GitHub means keeping a Claude token there.
 - **Four reviews of a plan cost more than one.** They run once, before any code,
   where a mistake is cheapest. The designer still gets a turn on a project without
   an interface; it can say so in one line.
-- **The local state is not on GitHub.** Another machine can't take over a running
+- **The local state is not on GitHub.** Another machine can take over an idea up to its plan, not a running
   factory. The issues, the plan and the PRs survive; `factory/jobs/` doesn't.
 - **The dependency the plan missed.** Two items that don't share files can still
   break each other. The checks run after syncing catch it if a test covers it.

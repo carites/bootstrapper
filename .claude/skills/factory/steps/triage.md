@@ -132,7 +132,7 @@ For NEEDS-INFO only: numbered questions for the author.
 
 Write every `intake.md` first, then run `factory/bin/job advance <id> <stage>`
 for each: ACCEPT → `planned`, PLAN → `planning` (then go on with **Plan** in
-SKILL.md, step 2), NEEDS-INFO → `needs-info`, REJECT → `rejected`. The script
+SKILL.md, step 2, unless it answers `idea-ready`: GitHub Actions plans it), NEEDS-INFO → `needs-info`, REJECT → `rejected`. The script
 refuses an incomplete or circular plan.
 
 A `planned` job can be replanned until it starts: edit `TOUCHES` or `AFTER` in

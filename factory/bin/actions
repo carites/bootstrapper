@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""Do the first steps of an idea on GitHub Actions: from the labels `idea` and `plan` to
+a structured idea and a reviewed plan on the issue. Building stays on your computer.
+
+On your computer:
+  actions check            is GitHub set up for it? Says what is missing and how to fix it
+  actions on               write the workflow and set `ideas_on: github` in config.json
+  actions off              undo that: `/factory` on your computer does these steps again
+
+On GitHub, from .github/workflows/factory.yml:
+  actions run <issue>      do what the issue's labels ask for
+  actions stopped <issue>  say on the issue that the run was cut off, if it hasn't said why
+
+There it takes the manager's place, without a model: it starts each agent with
+`claude -p`, and the code behind `job advance` checks and posts what they write. An
+agent gets no shell and no GitHub token, and can write only in its job's folder.
+"""
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+
+import ideas  # noqa: E402
+from core import (BASE, CONFIG, FACTORY, IN_ACTIONS, JOBS, LABELS, REPO, Failed, Refused,  # noqa: E402
+                  comment, fetch_base, fetch_issue, gh, gh_json, job_dir, label, listed, new_job, operator,
+                  parse_header, plan_lock, require, run, save)
+from jobs import header_line  # noqa: E402
+
+WORKFLOW = ".github/workflows/factory.yml"
+SECRETS = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY")  # the first one that is set is used
+SIGN_IN = f"""In a terminal of your own, not in a chat with Claude, since the token is a password:
+
+    cd {{folder}}
+    claude setup-token                        # opens the browser, then prints a token
+    gh secret set {SECRETS[0]}     # paste the token when it asks
+
+The token lasts a year and uses your Claude subscription. To pay per use instead, skip
+setup-token and store an API key: `gh secret set {SECRETS[1]}`."""
+
+
+# ---- On GitHub -------------------------------------------------------------
+
+
+def agent_env():
+    """The run's environment without its GitHub access, and with one way to sign in."""
+    env = {k: v for k, v in os.environ.items()
+           if k not in {"GH_TOKEN", "GITHUB_TOKEN", *SECRETS} and not k.startswith(("ACTIONS_", "GIT_CONFIG_"))}
+    name = next(s for s in SECRETS if os.environ.get(s))
+    return {**env, name: os.environ[name], "DISABLE_AUTOUPDATER": "1"}
+
+
+def agent(job, role, task, session=None):
+    """Run one agent to its end, or resume it. Returns its session."""
+    top = parse_header((REPO / f".claude/agents/factory-{role}.md").read_text().split("---\n")[1])
+    tools = [t for t in listed(top["TOOLS"]) if t != "Bash"]
+    prompt = f"{header_line(job)} {task} You have no shell here: read files, and look things up on the web."
+    cmd = ["claude", "-p", prompt, "--agent", f"factory-{role}", "--model", top["MODEL"], "--effort", top["EFFORT"],
+           "--tools", ",".join(tools), "--strict-mcp-config", "--output-format", "json",
+           # Anything else that would ask for permission is refused: other files, and what is outside the project.
+           "--permission-mode", "dontAsk", "--allowedTools", f"Edit(/{job_dir(job['id'])}/**)", "WebSearch", "WebFetch"]
+    if session:
+        cmd += ["--resume", session]
+    start = time.monotonic()
+    res = subprocess.run(cmd, cwd=REPO, env=agent_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    try:
+        out = json.loads(res.stdout)
+        out = out if isinstance(out, dict) else out[-1]
+    except (ValueError, IndexError):
+        out = {"is_error": True, "result": (res.stderr or res.stdout).strip()[-500:]}
+    said = str(out.get("result") or "").strip()
+    minutes, cost = (time.monotonic() - start) / 60, out.get("total_cost_usd") or 0
+    print(f"{role}: {minutes:.1f} min, ${cost:.2f}. {said[:300]}", flush=True)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+            f.write(f"- **{role}**: {minutes:.1f} min, ${cost:.2f} API-equivalent\n")
+    if res.returncode != 0 or out.get("is_error"):
+        why = f"The {role} couldn't run: {said or 'it said nothing'}"
+        if out.get("api_error_status") in {401, 403} or "authenticate" in said:
+            why += f"\n\nGitHub can't sign in to Claude.\n\n{SIGN_IN.format(folder='<the project>')}"
+        raise Failed(why)
+    return out["session_id"]
+
+
+def move(job, stage, role, session):
+    """Advance. What is refused because of what an agent wrote goes back to it, twice at most."""
+    for tries in range(3):
+        try:
+            job = ideas.advance(ideas.sync(job), stage)
+            save(job)
+            print(f"{job['id']}: {stage}", flush=True)
+            return
+        except Failed:
+            raise
+        except Refused as e:
+            if tries == 2:
+                raise
+            print(f"refused: {e}", flush=True)
+            session = agent(job, role, f"The script refuses it: {e}. Put that right, and nothing else.", session)
+
+
+def structure(job):
+    move(job, "idea-ready", "creator", agent(job, "creator", "Structure this idea."))
+
+
+def plan(job):
+    folder = job_dir(job["id"])
+    revise = (folder / "plan" / "product.md").exists()
+    move(job, "team", "planner", agent(job, "planner", "Revise the plan." if revise else "Write the plan."))
+    (folder / "team").mkdir(exist_ok=True)
+    # Each changes only its own section, so they work at the same time. Product comes last.
+    *first, last = ideas.TEAM
+    with ThreadPoolExecutor(len(first)) as pool:
+        list(pool.map(lambda role: agent(job, role, "Review the plan."), first))
+    for role in ideas.missing_reviews(job):
+        if role != last:
+            agent(job, role, "Review the plan.")
+    move(job, "plan-ready", last, agent(job, last, "Review the plan."))
+
+
+def may_order(who):
+    """A label can also come with an issue template, which anyone can use to open an issue."""
+    p = gh_json("api", f"repos/{{owner}}/{{repo}}/collaborators/{who}/permission")
+    return p["permission"] in {"admin", "write"} or p.get("role_name") == "triage"
+
+
+def cmd_run(n):
+    issue = fetch_issue(n)
+    stage = ideas.order({l["name"] for l in issue["labels"]})
+    if CONFIG["ideas_on"] != "github":
+        return print("config.json says `ideas_on: computer`: `/factory` does this there")
+    if issue["state"] != "OPEN" or stage not in {"idea", "planning"}:
+        return print(f"#{n} has nothing for this run to do")
+    if not may_order(operator()):
+        return print(f"@{operator()} can't label issues in this repository, so this isn't an order")
+    try:
+        require(any(os.environ.get(s) for s in SECRETS),
+                f"GitHub can't sign in to Claude: the repository has no secret `{SECRETS[0]}`.\n\n"
+                + SIGN_IN.format(folder="<the project>"))
+        JOBS.mkdir(parents=True, exist_ok=True)
+        plan_lock()
+        job = new_job(issue, **ideas.blank())
+        save(ideas.start(job, issue, stage))
+        if stage == "idea":
+            structure(job)
+            if ideas.order({l["name"] for l in fetch_issue(n)["labels"]}) != "planning":
+                return
+            move(job, "planning", None, None)
+        plan(job)
+    except Refused as e:
+        print(e, file=sys.stderr)
+        stop(n, str(e))
+        sys.exit(1)
+
+
+def stop(n, why):
+    """Say why on the issue and take the order back, so that adding the label again retries it."""
+    env = os.environ
+    log = f"{env['GITHUB_SERVER_URL']}/{env['GITHUB_REPOSITORY']}/actions/runs/{env['GITHUB_RUN_ID']}"
+    on = {l["name"] for l in fetch_issue(n)["labels"]}
+    orders = [LABELS[k] for k in ("idea", "plan") if LABELS[k] in on]
+    again = " and ".join(f"`{o}`" for o in orders) or "the label"
+    comment("issue", n, f"### Factory: this step stopped\n\n{why}\n\n[The run]({log}) has the details. Nothing "
+            f"unfinished was posted here. To try again, add {again} again.")
+    label("issue", n, add=[LABELS["your_turn"]], remove=orders)
+
+
+def cmd_stopped(n):
+    if ideas.order({l["name"] for l in fetch_issue(n)["labels"]}) in {"idea", "planning"}:
+        stop(n, "The run was cut off: it was cancelled, took over an hour, or couldn't install Claude Code.")
+
+
+# ---- On your computer ------------------------------------------------------
+
+
+def workflow():
+    """The workflow, with this project's label names."""
+    text = (FACTORY / "lib" / "workflow.yml").read_text()
+    for name in ("idea", "plan"):
+        text = text.replace(f"== '{name}'", "== '{}'".format(LABELS[name].replace("'", "''")))
+    return text
+
+
+def write_own(path, text):
+    """Write or delete a file of the factory. The install's record follows, so the uninstaller
+    still knows it, unless the file wasn't as recorded: then it holds edits of the user's."""
+    digest = lambda data: hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()  # as in uninstall
+    file, record = REPO / path, FACTORY / "installed.json"
+    known = json.loads(record.read_text()) if record.exists() else None
+    before = digest(file.read_bytes()) if file.exists() else None
+    if text is None:
+        file.unlink(missing_ok=True)
+    else:
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text)
+    if known and known["files"].get(path) == before:
+        known["files"].pop(path, None)
+        if text is not None:
+            known["files"][path] = digest(text.encode())
+        record.write_text(json.dumps(known, indent=2) + "\n")
+
+
+def to_commit():
+    """The command for what `on` and `off` change. The record is there once the install is done."""
+    record = " factory/installed.json" if (FACTORY / "installed.json").exists() else ""
+    return f"git add {WORKFLOW} factory/config.json{record}"
+
+
+def cmd_switch(on):
+    file = REPO / WORKFLOW
+    config = (FACTORY / "config.json").read_text()
+    new = re.sub(r'("ideas_on":\s*)"\w+"', rf'\1"{"github" if on else "computer"}"', config)
+    require('"ideas_on"' in config, 'factory/config.json has no `"ideas_on"`: add `"ideas_on": "computer",` to it')
+    ours = not file.exists() or "factory/bin/actions" in file.read_text()
+    require(ours, f"{WORKFLOW} exists and isn't the factory's: rename it first")
+    if on or file.exists():
+        write_own(WORKFLOW, workflow() if on else None)
+    if new != config:
+        write_own("factory/config.json", new)
+    print(f"Ideas are structured and planned {'by GitHub Actions' if on else 'on your computer'} once this is on "
+          f"origin/{BASE}:\n\n    {to_commit()}\n    git commit -m \"Factory: ideas on "
+          f"{'GitHub Actions' if on else 'my computer'}\"\n    git push\n\n"
+          + ("Then run `factory/bin/actions check`: it says what else GitHub needs." if on else
+             f"The secret stays on GitHub until you run `gh secret delete {SECRETS[0]}`."))
+
+
+def cmd_check():
+    """Each thing GitHub needs, and how to fix what is missing."""
+    JOBS.mkdir(parents=True, exist_ok=True)
+    fetch_base()
+    at_origin = lambda path: run(["git", "show", f"origin/{BASE}:{path}"], check=False).stdout
+    names = lambda *cmd: {x["name"] for x in gh_json(*cmd, "--json", "name")}
+    remote = at_origin("factory/config.json")
+    enabled = run(["gh", "api", "repos/{owner}/{repo}/actions/permissions", "--jq", ".enabled"], check=False)
+    # An organization's secrets aren't in the repository's own list; the call fails without an organization.
+    shared = run(["gh", "api", "repos/{owner}/{repo}/actions/organization-secrets", "--jq", ".secrets[].name"],
+                 check=False)
+    secrets = names("secret", "list") | (set(shared.stdout.split()) if shared.returncode == 0 else set())
+    missing = [l for l in LABELS.values() if l not in names("label", "list", "--limit", "500")]
+    url = gh("repo", "view", "--json", "url", "--jq", ".url").strip()
+    results = [
+        ("config.json says `ideas_on: github`", CONFIG["ideas_on"] == "github", "Run `factory/bin/actions on`."),
+        (f"the workflow is on origin/{BASE}",
+         at_origin(WORKFLOW) == workflow() and bool(remote) and json.loads(remote).get("ideas_on") == "github",
+         f"Run `factory/bin/actions on`, then `{to_commit()}`,\ncommit, and push to {BASE}. If GitHub refuses the "
+         "push for lack of the `workflow` scope, run\n`gh auth refresh -s workflow` in a terminal first."),
+        ("the factory's labels exist", not missing,
+         f"Create them with `gh label create <name>`: {', '.join(missing)}."),
+        ("Actions is enabled in the repository", enabled.returncode != 0 or enabled.stdout.strip() == "true",
+         f"Allow actions at {url}/settings/actions."),
+        ("GitHub can sign in to Claude", bool(secrets & set(SECRETS)), SIGN_IN.format(folder=REPO)),
+    ]
+    for what, good, fix in results:
+        print(f"{'ok  ' if good else 'TODO'}  {what}" + ("" if good else "\n" + re.sub(r"(?m)^(?=.)", "      ", fix)))
+    if not all(good for _, good, _ in results):
+        sys.exit(1)
+    print(f"\nReady. Add the label `{LABELS['idea']}` to an issue; the run shows up at {url}/actions.")
+
+
+def main(argv):
+    if argv[:1] in ([], ["-h"], ["--help"]):
+        return print(__doc__.strip())
+    if IN_ACTIONS:  # for git, since the checkout keeps no token the agents could read
+        os.environ.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="credential.helper",
+                          GIT_CONFIG_VALUE_0="!gh auth git-credential")
+    try:
+        if argv == ["check"]:
+            cmd_check()
+        elif argv in (["on"], ["off"]):
+            cmd_switch(argv == ["on"])
+        elif len(argv) == 2 and argv[0] in {"run", "stopped"} and argv[1].isdigit():
+            require(IN_ACTIONS, "this runs on GitHub; on your computer use `/factory`")
+            (cmd_run if argv[0] == "run" else cmd_stopped)(int(argv[1]))
+        else:
+            print(__doc__.strip(), file=sys.stderr)
+            sys.exit(2)
+    except Refused as e:
+        print(f"actions: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

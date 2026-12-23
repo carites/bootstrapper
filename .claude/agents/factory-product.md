@@ -2,7 +2,7 @@
 name: factory-product
 description: 'The factory''s product and project manager. Reviews last: settles the team''s notes, keeps the plan true to the idea and cuts it into work items. Owns docs and copy, and accepts the finished result. Spawned only by the /factory manager.'
 tools: Read, Grep, Glob, Bash, Edit, Write, WebSearch, WebFetch
-model: opus
+model: claude-opus-5-6
 effort: high
 hooks:
   Stop:

@@ -2,7 +2,7 @@
 name: factory-creator
 description: 'Turns a raw idea in a GitHub issue into a clear, structured one the user can edit, before anything is planned. Writes idea.md. Spawned only by the /factory manager.'
 tools: Read, Grep, Glob, Write, WebSearch
-model: opus
+model: claude-opus-5-6
 effort: medium
 ---
 

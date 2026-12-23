@@ -2,6 +2,7 @@
   "concurrency": 3,
   "max_rounds": 3,
   "watch_seconds": 60,
+  "ideas_on": "computer",
   "base_branch": "main",
   "merge_method": "merge",
   "labels": {

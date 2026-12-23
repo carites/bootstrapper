@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+"""A stand-in for `claude -p`: writes what the agent it is asked to be would write, and
+logs each call to $FAKE_GH/claude.jsonl. When a test writes $FAKE_GH/claude-script.py,
+that runs first, with the names below, and can write something else and `reply`."""
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+prompt = args[args.index("-p") + 1]
+flag = lambda name: args[args.index(name) + 1] if name in args else None
+role = flag("--agent").removeprefix("factory-")
+folder = Path(re.search(r"Job folder: (.+?)/\. ", prompt)[1])
+root = Path(os.environ["FAKE_GH"])
+with open(root / "claude.jsonl", "a") as f:
+    f.write(json.dumps({"role": role, "prompt": prompt, "args": args, "env": sorted(os.environ)}) + "\n")
+calls = [json.loads(l) for l in (root / "claude.jsonl").read_text().splitlines()]
+
+
+def reply(text, **more):
+    print(json.dumps({"is_error": False, "result": text, "session_id": f"s-{role}", "total_cost_usd": 0.5, **more}))
+    sys.exit(1 if more.get("is_error") else 0)
+
+
+script = root / "claude-script.py"
+if script.exists():
+    exec(script.read_text())
+if role == "creator":
+    (folder / "idea.md").write_text("# Bakery orders\n\nTake orders.\n")
+elif role == "planner":
+    for name in ("product", "architecture", "engineering", "design"):
+        (folder / f"plan/{name}.md").write_text(f"# {name.capitalize()}\n\nThe {name}.\n")
+    (folder / "plan/work.md").write_text((root / "work.md").read_text())
+else:
+    (folder / "team" / f"{role}.md").write_text(f"VERDICT: CHANGED\n\n## Summary\n- {role} did it\n")
+reply("done")

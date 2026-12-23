@@ -9,20 +9,23 @@ is an order: it stays on while the agents work and comes off when they are done.
 What you edit lives on GitHub: the structured idea is the issue's body, the plan is
 one comment on it. Both are read back before the next stage, so your edits count. One
 you make while the agents work is handed to them before their version replaces yours.
+
+So GitHub has all it takes to go on from `idea-ready` or `plan-ready`, and those steps
+can run on another machine: GitHub Actions, when config.json says `ideas_on: github`.
 """
 
 import difflib
 import re
 
 import jobs
-from core import (CHECKS, LABELS, MARKER, PLAN_MARKER, RISKS, ROLES, SURFACES, bootstrapping, check_paths, comment,
+from core import (BOT, CHECKS, ELSEWHERE, LABELS, MARKER, PLAN_MARKER, RISKS, ROLES, SURFACES, bootstrapping, check_paths, comment,
                   cost_usd, covers, everything, fetch_issue, first_line, gh, gh_json, gh_send, header, is_idea,
-                  job_dir, label, listed, making, new_job, now, outside_code, parse_header, plan_lock,
-                  refresh_base_tree, require, run, save, section, unix, write_issue_md)
+                  job_dir, label, listed, making, new_job, now, operator, outside_code, parse_header,
+                  plan_lock, refresh_base_tree, require, run, save, section, unix, write_issue_md)
 
 TRANSITIONS = {
     "idea": {"idea-ready"},
-    "idea-ready": {"idea", "planning", "dropped"},
+    "idea-ready": {"idea", "planning", "building", "dropped"},
     "planning": {"team"},
     "team": {"plan-ready"},
     "plan-ready": {"idea", "planning", "building", "dropped"},
@@ -39,6 +42,12 @@ AGENTS = {"idea", "planning", "team", "accepting"}
 SECTIONS = ("product", "architecture", "engineering", "design", "work")
 TEAM = ROLES
 IDEA_MARKER = "<!-- factory:idea -->"
+ORIGINAL = "<details><summary>The original idea</summary>"
+# On a plan whose idea was rewritten after it.
+STALE_MARKER = "<!-- factory:stale -->"
+STALE = (f"{STALE_MARKER}\n> **The idea changed after this plan was written.** Add the label "
+         f"`{LABELS['plan']}` to bring the plan up to date before you approve it.\n\n")
+ON_ACTIONS = "GitHub Actions does this step; its runs are on the repository's Actions page"
 LIMIT = 60000  # GitHub refuses issue bodies and comments over 65,536 characters
 
 # The labels that order a stage, in the order they are obeyed when several are on.
@@ -172,6 +181,31 @@ def publish_plan(job):
     remember(job, "plan", sent["body"])
 
 
+def find_plan(n):
+    """The plan comment on an issue, or None. Only one the factory wrote counts: in a
+    public repository anyone can post something that looks like it."""
+    found, page = None, 1
+    while True:
+        batch = gh_json("api", f"repos/{{owner}}/{{repo}}/issues/{n}/comments?per_page=100&page={page}")
+        for c in batch:
+            if PLAN_MARKER in c["body"] and c["user"]["login"] in BOT | {operator()}:
+                found = c
+        if len(batch) < 100:
+            return found
+        page += 1
+
+
+def no_build(n, known=None):
+    """Why issue #n can't be built from the plan on it (`known` is its id), or None when it can."""
+    plan = gh_json("api", f"repos/{{owner}}/{{repo}}/issues/comments/{known}") if known else find_plan(n)
+    if not plan:
+        return f"labeled {LABELS['build']} but has no plan yet: the user has to add {LABELS['plan']}"
+    if STALE_MARKER in plan["body"]:
+        return (f"labeled {LABELS['build']} but its idea changed after the plan: the user has to add "
+                f"{LABELS['plan']}")
+    return None
+
+
 def fetch_plan(job):
     return unix(gh_json("api", f"repos/{{owner}}/{{repo}}/issues/comments/{job['plan_comment']}")["body"])
 
@@ -206,6 +240,14 @@ def idea_text(issue):
     return f"# {issue['title']}\n\n{issue['body'] or ''}"
 
 
+def original_of(issue):
+    """The user's first words. A structured idea carries them at the bottom."""
+    body = unix(issue["body"]).strip()
+    if IDEA_MARKER in body and ORIGINAL in body:
+        return body.rsplit(ORIGINAL, 1)[1].rsplit("</details>", 1)[0].strip() + "\n"
+    return f"**{issue['title']}**\n\n{body}\n"
+
+
 def post_idea(job):
     """Put the structured idea in the issue's title and body, above the original."""
     d = job_dir(job["id"])
@@ -214,7 +256,7 @@ def post_idea(job):
     require(m and m.group(2).strip(), "idea.md must start with `# <title>` and have a body")
     title = m.group(1).strip()
     original = (d / "original.md").read_text().strip()
-    body = (f"{IDEA_MARKER}\n{m.group(2).strip()}\n\n<details><summary>The original idea</summary>\n\n"
+    body = (f"{IDEA_MARKER}\n{m.group(2).strip()}\n\n{ORIGINAL}\n\n"
             f"{original}\n\n</details>\n")
     require(len(body) <= LIMIT, f"the idea is {len(body)} characters and GitHub takes {LIMIT}: shorten idea.md")
     check_edits(job, "idea", idea_text(fetch_issue(job["issue"])), [d / "idea.md"])
@@ -288,6 +330,10 @@ def advance(job, stage):
 
     if old == "idea":  # → idea-ready
         post_idea(job)
+        plan = find_plan(n)
+        if plan and STALE_MARKER not in plan["body"]:
+            gh_send("PATCH", f"issues/comments/{plan['id']}",
+                    {"body": unix(plan["body"]).replace(PLAN_MARKER + "\n", f"{PLAN_MARKER}\n{STALE}", 1)})
         comment("issue", n, "### Factory: your idea is ready to read\n\nI rewrote the issue's description as a "
                 "structured idea; what you wrote first is at the bottom. Edit it until it says what you want, "
                 f"then add the label `{LABELS['plan']}` to have it planned. To have me revise it instead, comment "
@@ -295,6 +341,7 @@ def advance(job, stage):
         label("issue", n, add=[LABELS["your_turn"]], remove=[LABELS["idea"]])
 
     elif stage in {"idea", "planning"}:  # an order from the user
+        require(not ELSEWHERE, ON_ACTIONS)
         if stage == "planning" and job["plan_comment"]:
             pull_plan(job)
             archive_team(job)
@@ -332,6 +379,9 @@ def advance(job, stage):
     elif stage == "building":
         require(LABELS["build"] in {l["name"] for l in fetch_issue(n)["labels"]},
                 f"#{n} isn't labeled {LABELS['build']}: only the user approves a plan")
+        why = no_build(n, job["plan_comment"])
+        require(not why, f"#{n} is {why}")
+        job["plan_comment"] = job["plan_comment"] or find_plan(n)["id"]
         pull_plan(job)
         items = check_work(job)
         create_items(job, items)
@@ -372,11 +422,16 @@ def blank():
 
 
 def start(job, issue, stage):
-    """The first stage of a new idea, or of a job that turned out to need a plan."""
+    """The first stage here of a new idea, of one whose earlier steps were done on another
+    machine, or of a job that turned out to need a plan."""
     d = job_dir(job["id"])
-    (d / "original.md").write_text(f"**{issue['title']}**\n\n{unix(issue['body']).strip()}\n")
+    (d / "original.md").write_text(original_of(issue))
     (d / "plan").mkdir(exist_ok=True)
-    job["stage"], job["ended"] = stage, None
+    job["stage"], job["ended"] = stage, now() if stage in WAITING else None
+    plan = None if stage == "idea" else find_plan(job["issue"])
+    if plan:
+        job["plan_comment"] = plan["id"]
+        pull_plan(job)
     remember(job, "idea", idea_text(write_issue_md(job)))
     refresh_base_tree()
     return job
@@ -393,7 +448,8 @@ def adopt(job):
     comment("issue", job["issue"], "### Factory intake: this needs a plan first\n\n" + why)
     label("issue", job["issue"], add=[LABELS["plan"]], remove=[LABELS["queue"]])
     keep = ("id", "issue", "title", "issue_url", "cost_usd", "started", "ended")
-    return start({**{k: job[k] for k in keep}, **blank()}, issue, "planning")
+    # The label just added starts GitHub Actions, when that is who plans.
+    return start({**{k: job[k] for k in keep}, **blank()}, issue, "idea-ready" if ELSEWHERE else "planning")
 
 
 def order(labels):
@@ -422,10 +478,13 @@ def rows(job, labels, all_):
                                        + [x for x in left if x.startswith("#")]))
     if stage in WAITING:
         want = order(labels)
-        if want in TRANSITIONS[stage]:
+        if want in {"idea", "planning"} and ELSEWHERE:
+            return line("track", ON_ACTIONS)
+        why = no_build(job["issue"], job["plan_comment"]) if want == "building" else None
+        if want and not why:
             return line(verbs[want], job["title"])
-        if want == "building":
-            return line("wait", f"labeled {LABELS['build']} but has no plan yet: the user has to add {LABELS['plan']}")
+        if why or ELSEWHERE:
+            return line("wait", why or "the user reads it on GitHub, then adds the next label")
         return line("wait", f"the user edits the idea, then labels it {LABELS['plan']}" if stage == "idea-ready"
                     else f"the user edits the plan, then labels it {LABELS['build']}")
     return line("skip", f"{stage}; delete factory/jobs/{job['id']} to start over" if order(labels) else stage)

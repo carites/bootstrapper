@@ -36,7 +36,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 
 import ideas  # noqa: E402
 import jobs  # noqa: E402
-from core import (BASE, BASE_TREE, CONFIG, JOBS, LABELS, REPO, Refused, die, dollars, everything,  # noqa: E402
+from core import (CONFIG, ELSEWHERE, JOBS, LABELS, Refused, die, dollars, everything,  # noqa: E402
                   fetch_issue, find, is_idea, job_dir, load, making, new_job, open_issues, operator, plan_lock,
                   refresh_base_tree, require, save, write_issue_md)
 
@@ -62,7 +62,13 @@ def cmd_create(number):
     require(issue["state"] == "OPEN", f"issue #{number} is {issue['state'].lower()}")
     labels = {l["name"] for l in issue["labels"]}
     stage = ideas.order(labels)
-    new_idea = stage in {"idea", "planning"}
+    if stage == "building" and LABELS["queue"] not in labels:
+        # Planned by GitHub Actions, or on another computer: the plan is on the issue.
+        why = ideas.no_build(number)
+        require(not why, f"issue #{number} is {why}")
+        stage = "plan-ready"
+    new_idea = stage in {"idea", "planning", "plan-ready"}
+    require(not ELSEWHERE or stage not in {"idea", "planning"}, ideas.ON_ACTIONS)
     require(new_idea or LABELS["queue"] in labels,
             f"issue #{number} isn't labeled {LABELS['idea']}, {LABELS['plan']} or {LABELS['queue']}")
     job = new_job(issue, **(ideas if new_idea else jobs).blank())
@@ -100,14 +106,17 @@ def queue():
         if n in known:
             continue
         if n not in {j["issue"] for j in all_} and want in {"idea", "planning"}:
-            ideas_.append(("idea" if want == "idea" else "plan", n, "-", "-", issue["title"]))
+            ideas_.append(("track", n, "-", "-", ideas.ON_ACTIONS) if ELSEWHERE else
+                          ("idea" if want == "idea" else "plan", n, "-", "-", issue["title"]))
         elif LABELS["queue"] in issue["labels"]:
             plain[n] = issue
+        elif want == "building":
+            why = ideas.no_build(n)
+            ideas_.append(("wait", n, "-", "-", f"{why}, or {LABELS['queue']} for a change that needs none") if why else
+                          ("build", n, "-", "-", issue["title"]))
         else:
-            note = (f"already the job {next(j['id'] for j in all_ if j['issue'] == n)}; delete its folder to plan it"
-                    if want != "building" else f"labeled {LABELS['build']} without a plan: the user has to add "
-                    f"{LABELS['plan']}, or {LABELS['queue']} for a change that needs none")
-            ideas_.append(("wait", n, "-", "-", note))
+            ideas_.append(("wait", n, "-", "-", f"already the job {next(j['id'] for j in all_ if j['issue'] == n)}; "
+                                                "delete its folder to plan it"))
     for j in all_:
         if is_idea(j):
             ideas_.append(ideas.rows(j, issues.get(j["issue"], {"labels": set()})["labels"], all_))
@@ -154,20 +163,6 @@ def cmd_wait():
             if failures == 10:
                 die(f"the queue failed 10 times in a row: {res.stderr.strip()}")
         time.sleep(CONFIG["watch_seconds"])
-
-
-def cmd_header(job, verifier):
-    """Agents find their files by this line, and `cost_usd` finds the agents by it."""
-    port = CONFIG["ports"]["base"] + CONFIG["ports"]["step"] * int(job["id"].split("-")[0]) + verifier
-    line = f"Job: {job['id']}. Job folder: {job_dir(job['id'])}/. Main checkout: {REPO}. "
-    if is_idea(job):
-        line += f"Code: {BASE_TREE}. "
-    else:
-        line += f"Worktree: {jobs.tree_of(job)}. Branch: {jobs.branch_of(job)}. Base: origin/{BASE}. "
-    line += f"Issue: #{job['issue']}. Port: {port}."
-    if verifier:
-        line += f" PR: #{job['pr']}. Review round {job['round']}."
-    print(line)
 
 
 def cmd_reject(job, text):
@@ -231,7 +226,7 @@ def main(argv):
             cmd_advance(resolve(args[0]), args[1])
         elif cmd == "header" and (len(args) == 1 or args[1:] == ["verifier"]):
             job = json.loads((job_dir(find(args[0])) / "job.json").read_text())
-            cmd_header(only_jobs(job) if args[1:] else job, verifier=len(args) == 2)
+            print(jobs.header_line(only_jobs(job) if args[1:] else job, verifier=len(args) == 2))
         elif cmd == "publish" and len(args) == 1:
             job = resolve(args[0])
             require(is_idea(job) and job["stage"] == "plan-ready", f"{job['id']} has no plan waiting for approval")

@@ -12,7 +12,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from core import (BASE, BIN, CHECKS, CONFIG, JOBS, LABELS, MARKER, RISKS, ROLES, SURFACES, WORKTREES, Refused,
+from core import (BASE, BASE_TREE, BIN, CHECKS, CONFIG, JOBS, LABELS, MARKER, REPO, RISKS, ROLES, SURFACES, WORKTREES, Refused,
                   bootstrapping, check_paths, comment, cost_usd, covers, everything, fetch_base, fetch_issue,
                   first_line, gh, gh_json, header, is_idea, job_dir, label, listed, lock, now, operator, plan_lock,
                   require, run, save, section, write_issue_md)
@@ -57,6 +57,20 @@ def tree_of(job):
 
 def all_jobs():
     return [read_plan(j) for j in everything() if not is_idea(j)]
+
+
+def header_line(job, verifier=False):
+    """The start of every prompt. Agents find their files by it, and `cost_usd` finds the agents."""
+    port = CONFIG["ports"]["base"] + CONFIG["ports"]["step"] * int(job["id"].split("-")[0]) + verifier
+    line = f"Job: {job['id']}. Job folder: {job_dir(job['id'])}/. Main checkout: {REPO}. "
+    if is_idea(job):
+        line += f"Code: {BASE_TREE}. "
+    else:
+        line += f"Worktree: {tree_of(job)}. Branch: {branch_of(job)}. Base: origin/{BASE}. "
+    line += f"Issue: #{job['issue']}. Port: {port}."
+    if verifier:
+        line += f" PR: #{job['pr']}. Review round {job['round']}."
+    return line
 
 
 def round_dir(job, n=None):
