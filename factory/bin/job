@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""The only writer of factory/jobs/<job-id>/job.json.
+
+Every stage change goes through `advance`, which checks the files that justify it
+and refuses anything else. GitHub side effects that belong to a transition (labels,
+comments, issues, the worktree, the merge) happen here too, so no agent improvises
+them. Ideas are in factory/lib/ideas.py, jobs in factory/lib/jobs.py.
+
+Usage:
+  job queue                  what the manager should do now, one line per issue
+  job wait                   block until the queue has something new to act on, then print it
+  job create <issue>         new job for a `factory` issue, or idea for an `idea` or `plan` one; prints its id
+  job advance <job> <stage>  move a job or idea to <stage>, or refuse
+  job header <job> [verifier]  the line that starts every prompt about this job
+  job publish <idea>         update the plan comment on GitHub from plan/*.md
+  job merge <job>            review APPROVE → sync with the base branch, gate, merge the PR
+  job feedback <job>         needs-human → build, with your feedback (stdin) as feedback-<k>.md
+  job reject <job>           drop a waiting job or idea, with your reason (stdin)
+  job sync <job>             refresh job.json from the job's files
+  job summary [<job>...]     table of ideas and jobs: issue, stage, PR, cost, time
+
+<job> is a job id (004-dark-mode) or an issue number (12).
+"""
+
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+
+import ideas  # noqa: E402
+import jobs  # noqa: E402
+from core import (BASE, BASE_TREE, CONFIG, JOBS, LABELS, REPO, Refused, die, dollars, everything,  # noqa: E402
+                  fetch_issue, find, is_idea, job_dir, load, making, new_job, open_issues, operator, plan_lock,
+                  refresh_base_tree, require, save, write_issue_md)
+
+# Lines the manager has to act on. `job wait` wakes up for a new one of these.
+ACTIONS = {"idea", "plan", "build", "accept", "triage", "start"}
+SEEN = JOBS / ".seen.json"
+
+
+def kind_of(job):
+    return ideas if is_idea(job) else jobs
+
+
+def resolve(arg):
+    return load(find(arg))
+
+
+def cmd_create(number):
+    JOBS.mkdir(parents=True, exist_ok=True)
+    plan_lock()
+    existing = [j for j in everything() if j["issue"] == int(number)]
+    require(not existing, existing and f"issue #{number} already has {existing[0]['id']} ({existing[0]['stage']})")
+    issue = fetch_issue(number)
+    require(issue["state"] == "OPEN", f"issue #{number} is {issue['state'].lower()}")
+    labels = {l["name"] for l in issue["labels"]}
+    stage = ideas.order(labels)
+    new_idea = stage in {"idea", "planning"}
+    require(new_idea or LABELS["queue"] in labels,
+            f"issue #{number} isn't labeled {LABELS['idea']}, {LABELS['plan']} or {LABELS['queue']}")
+    job = new_job(issue, **(ideas if new_idea else jobs).blank())
+    with making(job):
+        if new_idea:
+            ideas.start(job, issue, stage)
+        else:
+            write_issue_md(job)
+        save(job)
+    print(job["id"])
+
+
+def cmd_advance(job, stage):
+    if not is_idea(job) and stage == "planning":
+        job = ideas.adopt(jobs.sync(job))
+    else:
+        job = kind_of(job).advance(kind_of(job).sync(job), stage)
+    save(kind_of(job).sync(job))
+    print(f"{job['id']}: {job['stage']}" + (f" (round {job['round']})" if job.get("round") else ""))
+
+
+def queue():
+    for j in jobs.all_jobs():
+        # A job is done once its PR is merged on GitHub, which also closes the issue.
+        if j["stage"] not in jobs.TERMINAL and j["pr"] and jobs.pr_state(j) == "MERGED":
+            j = load(j["id"])
+            if j["stage"] not in jobs.TERMINAL:
+                save(jobs.advance(jobs.sync(j), "merged"))
+    issues = open_issues(LABELS["idea"], LABELS["plan"], LABELS["build"], LABELS["queue"])
+    all_ = everything()
+    known = {j["issue"] for j in all_ if is_idea(j)}
+    ideas_, plain = [], {}
+    for n, issue in sorted(issues.items()):
+        want = ideas.order(issue["labels"])
+        if n in known:
+            continue
+        if n not in {j["issue"] for j in all_} and want in {"idea", "planning"}:
+            ideas_.append(("idea" if want == "idea" else "plan", n, "-", "-", issue["title"]))
+        elif LABELS["queue"] in issue["labels"]:
+            plain[n] = issue
+        else:
+            note = (f"already the job {next(j['id'] for j in all_ if j['issue'] == n)}; delete its folder to plan it"
+                    if want != "building" else f"labeled {LABELS['build']} without a plan: the user has to add "
+                    f"{LABELS['plan']}, or {LABELS['queue']} for a change that needs none")
+            ideas_.append(("wait", n, "-", "-", note))
+    for j in all_:
+        if is_idea(j):
+            ideas_.append(ideas.rows(j, issues.get(j["issue"], {"labels": set()})["labels"], all_))
+    rank = {"resume": 0, "accept": 1, "build": 2, "plan": 3, "idea": 4}
+    ideas_.sort(key=lambda r: rank.get(r[0], 9))
+    acting = [r for r in ideas_ if r[0] in rank]
+    return acting + jobs.rows(plain, jobs.all_jobs()) + [r for r in ideas_ if r[0] not in rank]
+
+
+def cmd_queue(peek):
+    JOBS.mkdir(parents=True, exist_ok=True)
+    rows = queue()
+    if not peek:
+        refresh_base_tree()
+        tmp = SEEN.with_suffix(".tmp")
+        tmp.write_text(json.dumps([r[:4] for r in rows if r[0] in ACTIONS]))
+        tmp.replace(SEEN)
+    for row in rows:
+        print("\t".join(str(c) for c in row))
+
+
+def cmd_wait():
+    """Costs no tokens while it waits: the manager runs it in the background and is
+    woken when it exits. Each look is its own process, so this one holds no job's lock."""
+    JOBS.mkdir(parents=True, exist_ok=True)
+    guard = open(JOBS / ".watch.lock", "w")
+    try:
+        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        die("already waiting in another process")
+    parent, failures = os.getppid(), 0
+    while os.getppid() == parent:  # stop when the session that started it is gone
+        res = subprocess.run([sys.executable, __file__, "queue", "--peek"], capture_output=True, text=True)
+        if res.returncode == 0:
+            failures = 0
+            seen = {tuple(map(str, r)) for r in json.loads(SEEN.read_text())} if SEEN.exists() else set()
+            rows = [line.split("\t") for line in res.stdout.splitlines()]
+            new = [r for r in rows if r[0] in ACTIONS and tuple(r[:4]) not in seen]
+            if new:
+                print("\n".join("\t".join(r) for r in new))
+                return
+        else:
+            failures += 1  # a dropped connection shouldn't end the watch; a lasting problem should
+            if failures == 10:
+                die(f"the queue failed 10 times in a row: {res.stderr.strip()}")
+        time.sleep(CONFIG["watch_seconds"])
+
+
+def cmd_header(job, verifier):
+    """Agents find their files by this line, and `cost_usd` finds the agents by it."""
+    port = CONFIG["ports"]["base"] + CONFIG["ports"]["step"] * int(job["id"].split("-")[0]) + verifier
+    line = f"Job: {job['id']}. Job folder: {job_dir(job['id'])}/. Main checkout: {REPO}. "
+    if is_idea(job):
+        line += f"Code: {BASE_TREE}. "
+    else:
+        line += f"Worktree: {jobs.tree_of(job)}. Branch: {jobs.branch_of(job)}. Base: origin/{BASE}. "
+    line += f"Issue: #{job['issue']}. Port: {port}."
+    if verifier:
+        line += f" PR: #{job['pr']}. Review round {job['round']}."
+    print(line)
+
+
+def cmd_reject(job, text):
+    waiting = ideas.WAITING if is_idea(job) else jobs.WAITING | {"planned"}
+    require(job["stage"] in waiting, f"{job['id']} is in {job['stage']}, not {' or '.join(sorted(waiting))}")
+    (job_dir(job["id"]) / "rejection.md").write_text(
+        f"REJECTED\n\nBy @{operator()} while it was {job['stage']}.\n\n{text.strip()}\n")
+    kind = kind_of(job)
+    save(kind.advance(kind.sync(job), "dropped" if is_idea(job) else "rejected"))
+    print(f"{job['id']}: {job['stage']}")
+
+
+def elapsed(job):
+    start = datetime.fromisoformat(job["started"].replace("Z", "+00:00"))
+    end = datetime.fromisoformat(job["ended"].replace("Z", "+00:00")) if job["ended"] else datetime.now(timezone.utc)
+    minutes = int((end - start).total_seconds() // 60)
+    return f"{minutes // 60}h{minutes % 60:02d}m" if minutes >= 60 else f"{minutes}m"
+
+
+def cmd_summary(args):
+    ids = {find(a) for a in args}
+    chosen = [j for j in everything() if not args or j["id"] in ids]
+    rows = [("job", "issue", "owner", "stage", "round", "pr", "cost", "time")]
+    for j in chosen:
+        kind_of(j).sync(j)  # for display only, never saved
+        rows.append((j["id"], f"#{j['issue']}", "idea" if is_idea(j) else j.get("owner") or "-", j["stage"],
+                     str(j.get("round") or "-"), f"#{j['pr']}" if j.get("pr") else "-", dollars(j["cost_usd"]),
+                     elapsed(j)))
+    widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+    for r in rows:
+        print("  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip())
+    unknown = sum(j["cost_usd"] is None for j in chosen)
+    print(f"total {dollars(sum(j['cost_usd'] or 0 for j in chosen))} (API-equivalent, factory agents only"
+          + (f"; {unknown} unknown not included)" if unknown else ")"))
+
+
+def only_jobs(job):
+    require(not is_idea(job), f"{job['id']} is an idea, not a job")
+    return job
+
+
+def said():
+    text = sys.stdin.read()
+    require(text.strip(), "nothing on stdin")
+    return text
+
+
+def main(argv):
+    if not argv or argv[0] in {"-h", "--help"}:
+        print(__doc__.strip())
+        return
+    cmd, args = argv[0], argv[1:]
+    try:
+        if cmd == "queue" and args in ([], ["--peek"]):
+            cmd_queue(peek=bool(args))
+        elif cmd == "wait" and not args:
+            cmd_wait()
+        elif cmd == "create" and len(args) == 1 and args[0].isdigit():
+            cmd_create(args[0])
+        elif cmd == "advance" and len(args) == 2:
+            cmd_advance(resolve(args[0]), args[1])
+        elif cmd == "header" and (len(args) == 1 or args[1:] == ["verifier"]):
+            job = json.loads((job_dir(find(args[0])) / "job.json").read_text())
+            cmd_header(only_jobs(job) if args[1:] else job, verifier=len(args) == 2)
+        elif cmd == "publish" and len(args) == 1:
+            job = resolve(args[0])
+            require(is_idea(job) and job["stage"] == "plan-ready", f"{job['id']} has no plan waiting for approval")
+            ideas.check_work(job)
+            ideas.publish_plan(job)
+            print(f"{job['id']}: plan comment updated")
+        elif cmd == "merge" and len(args) == 1:
+            print(jobs.merge(only_jobs(resolve(args[0]))))
+        elif cmd == "feedback" and len(args) == 1:
+            print(jobs.feedback(only_jobs(resolve(args[0])), said()))
+        elif cmd == "reject" and len(args) == 1:
+            cmd_reject(resolve(args[0]), said())
+        elif cmd == "sync" and len(args) == 1:
+            job = resolve(args[0])
+            save(kind_of(job).sync(job))
+            print(f"{job['id']}: {job['stage']}" + ("" if is_idea(job) else
+                  f" round {job['round']} gate {job['gate'] or '-'} review {job['review'] or '-'}"))
+        elif cmd == "summary":
+            cmd_summary(args)
+        else:
+            die(f"bad arguments: {' '.join(argv)}\n\n{__doc__.strip()}")
+    except Refused as e:
+        die(str(e))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

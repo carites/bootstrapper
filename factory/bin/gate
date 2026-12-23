@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""The deterministic gate: does the job's branch pass the repo's checks?
+
+Usage:
+  gate <job-id>            write round-N/checks.md; exit 0 on PASS, 1 on FAIL
+  gate <job-id> --try      the same checks for the owner while building; records nothing
+  gate <job-id> --merge    same as the gate, as round-N/merge-checks.md (job merge runs it)
+  gate --hook              Stop hook of the role agents: exit 2 when one stops mid-job
+
+It runs factory/checks.sh in the job's worktree, taken from the commit the branch
+started from, so a branch can't change the checks it is judged by. It also fails
+when the branch changes the factory's own files in any way (OWN in core.py), or
+modifies or deletes a file matching config.json `protected_paths` (fnmatch patterns,
+where `*` also matches `/`); adding files there is fine.
+
+A new project has no checks yet. While the base branch still has the placeholder,
+the branch's own checks.sh runs and may be changed, and `job merge` leaves that PR
+to a human. The real checks can't mention the placeholder: the project would go on
+counting as new, with every branch judged by its own copy.
+"""
+
+import fnmatch
+import json
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+
+from core import BASE, CHECKS, CONFIG, OWN, PLACEHOLDER, Refused, checks_at, job_dir, run  # noqa: E402
+from jobs import round_dir, tree_of  # noqa: E402
+
+TAIL = 80
+
+
+def git(worktree, *args):
+    return run(["git", *args], cwd=worktree).stdout
+
+
+def protected_changes(worktree, new_project):
+    """The factory's files the branch changed, and existing protected_paths it modified or deleted."""
+    # Without renames, moving a file is deleting one and adding another.
+    diff = git(worktree, "-c", "core.quotepath=off", "diff", "--name-status", "--no-renames", f"origin/{BASE}...HEAD")
+    hits = []
+    for line in diff.splitlines():
+        status, path = line.split("\t")
+        if new_project and path == CHECKS:
+            continue
+        own = path.lower().startswith(OWN)  # a Mac takes Factory/ and factory/ for the same folder
+        if own or (status != "A" and any(fnmatch.fnmatch(path, p) for p in CONFIG["protected_paths"])):
+            hits.append(f"{status} {path}")
+    return hits
+
+
+def run_checks(worktree, script):
+    start = time.monotonic()
+    own = Path(worktree) / CHECKS
+    with tempfile.NamedTemporaryFile("w", suffix=".sh") as f:
+        f.write(script)
+        f.flush()
+        # From its real place, since a script may find the repo by its own path ($0). A branch
+        # whose copy differs fails anyway: it gets the right checks from a temporary file.
+        same = own.is_file() and own.read_text(errors="replace") == script
+        res = subprocess.run(["bash", CHECKS if same else f.name], cwd=worktree, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    return res.returncode, res.stdout, int(time.monotonic() - start)
+
+
+def gate(job_id, mode):
+    job = json.loads((job_dir(job_id) / "job.json").read_text())
+    worktree = tree_of(job)
+    if job["round"] < 1:
+        raise Refused(f"{job_id} hasn't started a build round")
+    commit = git(worktree, "rev-parse", "HEAD").strip()
+    script = checks_at(git(worktree, "merge-base", f"origin/{BASE}", "HEAD").strip(), worktree)
+    new_project = PLACEHOLDER in script
+    if new_project:
+        script = (Path(worktree) / CHECKS).read_text()
+    leftover = new_project and PLACEHOLDER in script
+    protected = protected_changes(worktree, new_project)
+    code, log, seconds = run_checks(worktree, script)
+    verdict = "PASS" if code == 0 and not protected and not leftover else "FAIL"
+    if mode == "--try":
+        print(log.rstrip())
+    else:
+        name = "merge-checks" if mode == "--merge" else "checks"
+        (round_dir(job) / f"{name}.log").write_text(log)
+        tail = "\n".join(log.rstrip().splitlines()[-TAIL:])
+        summary = [
+            f"checks.sh {'passed' if code == 0 else f'failed with exit {code}'} in {seconds}s"
+            + (" (the branch's own copy: the project had none yet)" if new_project else ""),
+            f"Protected paths: {'changed: ' + ', '.join(protected) if protected else 'none changed'}",
+            *([f"{CHECKS} still says `{PLACEHOLDER}`: write the real checks, without that text"] if leftover else []),
+            f"Commit {commit[:7]}" + (f", synced with the latest {BASE} before merging" if mode == "--merge" else ""),
+        ]
+        (round_dir(job) / f"{name}.md").write_text(
+            f"GATE: {verdict}\nCOMMIT: {commit}\n\n"
+            "## Summary\n" + "\n".join(f"- {s}" for s in summary) + "\n\n"
+            "## Protected paths\n"
+            + ("\n".join(f"- {p}" for p in protected) if protected else "None changed.")
+            + f"\n\n## checks.sh\nExit {code} in {seconds}s. Last {TAIL} lines of {name}.log:\n\n```\n{tail}\n```\n"
+        )
+    print(f"{'TRY' if mode == '--try' else 'GATE'}: {verdict} ({job_id} round {job['round']}, "
+          f"checks.sh exit {code} in {seconds}s"
+          + (f", {CHECKS} still says {PLACEHOLDER}" if leftover else "")
+          + (f", protected paths changed: {', '.join(protected)}" if protected else "") + ")")
+    sys.exit(0 if verdict == "PASS" else 1)
+
+
+def hook():
+    """The owner's goal check: it owns its job from `spec` until it leaves `gate`."""
+    event = json.load(sys.stdin)
+    if event.get("stop_hook_active"):
+        sys.exit(0)  # one nudge per stop; the manager handles an owner that still isn't done
+    with open(Path(event["agent_transcript_path"]).expanduser()) as f:
+        content = json.loads(f.readline())["message"]["content"]
+    prompt = content if isinstance(content, str) else " ".join(b.get("text", "") for b in content)
+    if "Job: " not in prompt:
+        sys.exit(0)  # not spawned by the factory
+    job_id = prompt.split("Job: ", 1)[1].split(".", 1)[0]
+    job = json.loads((job_dir(job_id) / "job.json").read_text())
+    if job["stage"] in {"spec", "build", "gate"}:
+        print(f"{job_id} is still in stage {job['stage']}, and that stage is yours. Keep going until the job "
+              f"reaches review. If you can't, write STATUS: BLOCKED in build.md and run "
+              f"`factory/bin/job advance {job_id} needs-human` from the build stage.", file=sys.stderr)
+        sys.exit(2)
+
+
+def main(argv):
+    if argv == ["--hook"]:
+        return hook()
+    if not argv or argv[0].startswith("-") or argv[1:] not in ([], ["--try"], ["--merge"]):
+        print(__doc__.strip(), file=sys.stderr)
+        sys.exit(2)
+    try:
+        gate(argv[0], argv[1] if len(argv) > 1 else None)
+    except Refused as e:
+        print(f"gate: {e}", file=sys.stderr)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

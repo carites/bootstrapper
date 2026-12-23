@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""A stand-in for `gh`: issues, comments and PRs in $FAKE_GH/state.json, and PR
+merges done for real in the bare repo $FAKE_GH/origin.git. It knows only the calls
+the factory makes and fails loudly on any other."""
+import argparse
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(os.environ["FAKE_GH"])
+STATE = ROOT / "state.json"
+lock = open(ROOT / "lock", "w")
+fcntl.flock(lock, fcntl.LOCK_EX)
+db = json.loads(STATE.read_text())
+if db.get("down"):
+    sys.exit("fake gh: no connection")
+
+
+def out(value):
+    STATE.write_text(json.dumps(db, indent=1))
+    print(value if isinstance(value, str) else json.dumps(value))
+    sys.exit(0)
+
+
+def bad(msg):
+    print(f"fake gh: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def tick():
+    db["clock"] += 1
+    return f"2026-01-01T{db['clock'] // 3600:02d}:{db['clock'] // 60 % 60:02d}:{db['clock'] % 60:02d}Z"
+
+
+def add_comment(number, body):
+    if len(body) > 65536:
+        bad("body is too long")
+    c = {"id": 9000 + tick_id(), "body": body, "author": {"login": "me"}, "createdAt": tick()}
+    db["issues"][str(number)]["comments"].append(c)
+    return c
+
+
+def tick_id():
+    db["clock"] += 1
+    return db["clock"]
+
+
+def issue(n):
+    return db["issues"].get(str(n)) or bad(f"no issue {n}")
+
+
+args = sys.argv[1:]
+if args[:2] == ["api", "user"]:
+    out("me")
+if args[0] == "api":
+    path = args[1].removeprefix("repos/{owner}/{repo}/")
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--method", default="GET")
+    ap.add_argument("--input")
+    ap.add_argument("-F")
+    o = ap.parse_args(args[2:])
+    if m := re.fullmatch(r"issues/comments/(\d+)", path):
+        c = next((c for i in db["issues"].values() for c in i["comments"] if c["id"] == int(m[1])), None)
+        if not c:
+            bad("HTTP 404")
+        if o.method == "PATCH":
+            c["body"] = json.load(sys.stdin)["body"]
+        out(c)
+    if (m := re.fullmatch(r"issues/(\d+)/comments", path)) and o.method == "POST":
+        out(add_comment(m[1], json.load(sys.stdin)["body"]))
+    if (m := re.fullmatch(r"issues/(\d+)/sub_issues", path)) and o.method == "POST":
+        issue(m[1]).setdefault("sub", []).append(o.F)
+        out({})
+    if m := re.fullmatch(r"issues/(\d+)", path):
+        out({"id": 700000 + int(m[1]), "number": int(m[1])})
+    bad(f"unknown api path {path}")
+
+ap = argparse.ArgumentParser()
+for flag in ("--json", "--label", "--state", "--title", "--body-file", "--add-label", "--remove-label", "--head", "--base",
+             "--body"):
+    ap.add_argument(flag)
+ap.add_argument("--limit")
+for flag in ("--draft", "--merge"):
+    ap.add_argument(flag, action="store_true")
+ap.add_argument("n", nargs="?")
+kind, verb = args[:2]
+o = ap.parse_args(args[2:])
+body = sys.stdin.read() if o.body_file == "-" else o.body
+
+if kind == "issue":
+    if verb == "create":
+        n = db["next"] = db["next"] + 1
+        if o.label not in db["labels"]:
+            bad(f"no label {o.label}")
+        db["issues"][str(n)] = {"number": n, "title": o.title, "body": body, "author": {"login": "me"},
+                                "labels": [{"name": o.label}], "state": "OPEN", "comments": [],
+                                "url": f"https://github.com/me/x/issues/{n}"}
+        out(db["issues"][str(n)]["url"])
+    if verb == "list":
+        out([i for i in db["issues"].values() if o.label in {l["name"] for l in i["labels"]}
+             and (o.state == "all" or i["state"] == "OPEN")])
+    i = issue(o.n)
+    if verb == "view":
+        out(i)
+    if verb == "close":
+        i["state"] = "CLOSED"
+        out("")
+    if verb == "comment":
+        add_comment(o.n, body)
+        out("")
+    if verb == "edit":
+        for l in (o.add_label or "").split(",") + (o.remove_label or "").split(","):
+            if l and l not in db["labels"]:
+                bad(f"no label {l}")
+        names = [l["name"] for l in i["labels"]]
+        names += [l for l in (o.add_label or "").split(",") if l and l not in names]
+        i["labels"] = [{"name": l} for l in names if l not in (o.remove_label or "").split(",")]
+        i["title"] = o.title or i["title"]
+        i["body"] = i["body"] if body is None else body
+        out("")
+def merge(p):
+    with tempfile.TemporaryDirectory() as t:
+        g = lambda *a: subprocess.run(["git", *a], cwd=t, check=True, capture_output=True)
+        g("clone", "-q", "-b", "main", str(ROOT / "origin.git"), ".")
+        g("-c", "user.name=me", "-c", "user.email=me@example.com", "merge", "--no-ff", "-m", f"Merge #{p['number']}",
+          f"origin/{p['head']}")
+        g("push", "-q", "origin", "main")
+    p["state"] = "MERGED"
+    for n in re.findall(r"Closes #(\d+)", p["body"]):
+        issue(n)["state"] = "CLOSED"
+
+
+if kind == "pr":
+    if verb == "create":
+        n = db["next"] = db["next"] + 1
+        db["prs"][str(n)] = {"number": n, "head": o.head, "body": body, "state": "OPEN", "isDraft": o.draft,
+                             "url": f"https://github.com/me/x/pull/{n}", "comments": []}
+        out("")
+    if verb == "list":
+        out([p for p in db["prs"].values() if p["head"] == o.head and p["state"] == "OPEN"])
+    p = db["prs"][o.n]
+    if verb == "view":
+        # In a merge queue: merged once it has been looked at this many times.
+        if p.get("queued"):
+            p["queued"] -= 1
+            if not p["queued"]:
+                merge(p)
+        out(p)
+    if verb == "ready":
+        p["isDraft"] = False
+        out("")
+    if verb == "comment":
+        p["comments"].append(body)
+        out("")
+    if verb == "close":
+        p["state"] = "CLOSED"
+        out("")
+    if verb == "merge":
+        if db.get("merge_queue"):
+            p["queued"] = db["merge_queue"]
+        else:
+            merge(p)
+        out("")
+bad(f"unknown call {args}")

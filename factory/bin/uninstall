@@ -1,0 +1,420 @@
+#!/usr/bin/env python3
+"""Remove the software factory from this project, and nothing else.
+
+Usage:
+  uninstall                      preview: what would be removed, what stays and why
+  uninstall --yes                do it
+  uninstall --delete-modified    with either: also remove factory files edited since the install
+  uninstall --abandon-jobs       with either: go ahead although jobs are still running
+  uninstall --record [--existed <path>...] [--ours <path>...] [--created <path>...]
+                                 the installer runs this last: write factory/installed.json
+
+It removes only what factory/installed.json says the install created and nobody
+changed since, the factory's marked blocks in shared files, and the runtime
+files the factory writes itself. A folder goes only when it is empty. Anything
+else stays and is listed. It never commits, pushes or touches GitHub.
+
+--record options:
+  --existed   a factory path where the project already had its own file; never removed
+  --ours      a committed factory file that came from an earlier install of the factory
+  --created   AGENTS.md, CLAUDE.md or .gitignore, when the install created the file
+"""
+
+import argparse
+import hashlib
+import json
+import re
+import subprocess
+import sys
+import unicodedata
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+JOBS = REPO / "factory" / "jobs"
+MANIFEST = "factory/installed.json"
+SELF = "factory/bin/uninstall"
+
+# The only paths this script may ever delete as factory files, whatever the
+# manifest says.
+FILES = [
+    ".claude/skills/factory/SKILL.md",
+    ".claude/skills/factory/steps/triage.md",
+    ".claude/skills/factory/steps/work-items.md",
+    ".claude/skills/factory/steps/team.md",
+    ".claude/skills/factory/steps/job.md",
+    ".claude/skills/factory/steps/spec.md",
+    ".claude/skills/factory/steps/build.md",
+    ".claude/skills/factory/steps/browser.md",
+    ".claude/skills/factory/steps/accept.md",
+    ".claude/skills/factory/lenses/code.md",
+    ".claude/skills/factory/lenses/security.md",
+    ".claude/skills/factory/lenses/ux.md",
+    ".claude/skills/factory/lenses/ui.md",
+    ".claude/agents/factory-creator.md",
+    ".claude/agents/factory-planner.md",
+    ".claude/agents/factory-architect.md",
+    ".claude/agents/factory-engineer.md",
+    ".claude/agents/factory-designer.md",
+    ".claude/agents/factory-product.md",
+    ".claude/agents/factory-verifier.md",
+    "factory/config.json",
+    "factory/checks.sh",
+    "factory/bin/job",
+    "factory/bin/gate",
+    "factory/lib/core.py",
+    "factory/lib/ideas.py",
+    "factory/lib/jobs.py",
+    "factory/dashboard.html",
+    SELF,
+]
+# Shared files the install adds one marked block to.
+BLOCKS = {
+    "AGENTS.md": ("<!-- software-factory:start -->", "<!-- software-factory:end -->"),
+    "CLAUDE.md": ("<!-- software-factory:start -->", "<!-- software-factory:end -->"),
+    ".gitignore": ("# software-factory:start", "# software-factory:end"),
+}
+# What the factory's scripts and agents write in a job's folder.
+JOB_FILE = re.compile(
+    r"job\.json|job\.tmp|\.lock|\.read-(idea|plan)|edits-(idea|plan)-\d+\.diff|(issue|intake|spec|build|decision|rejection|idea|original|acceptance)\.md"
+    r"|(intake|feedback)-\d+\.md|plan/(product|architecture|engineering|design|work)\.md"
+    r"|team(-\d+)?/(architect|engineer|designer|product)\.md"
+    r"|round-\d+/((merge-)?checks\.(md|log)|review\.md)")
+JOB_FOLDER = re.compile(r"plan|team(-\d+)?|round-\d+")
+JOB_ID = re.compile(r"\d{3,}-[a-z0-9-]+")
+JOBS_FILES = (".plan.lock", ".merge.lock", ".fetch.lock", ".watch.lock", ".seen.json", ".seen.tmp")
+BASE_TREE = "_base"  # the worktree the agents read the base branch in
+ACTIVE = {"spec", "build", "gate", "review", "merging", "idea", "planning", "team", "accepting"}
+
+
+def die(msg):
+    print(f"uninstall: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def git(*args, cwd=REPO):
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+
+
+def digest(data):
+    """Checksum that survives a checkout with other line endings."""
+    return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
+
+
+def is_plain(path):
+    """A regular file reached without symlinks, so deleting it can't reach elsewhere."""
+    return path.is_file() and not path.is_symlink() and path.parent.resolve() == path.parent
+
+
+def find_block(name):
+    """(text, start, end) of the factory's block in a shared file, or None."""
+    path = REPO / name
+    if not path.is_file():
+        return None
+    text = path.read_bytes().decode()
+    first, last = BLOCKS[name]
+    if text.count(first) != 1 or text.count(last) != 1:
+        return None
+    start, end = text.index(first), text.index(last) + len(last)
+    return (text, start, end) if start < end else None
+
+
+def without_block(text, start, end):
+    before, after = text[:start], text[end:]
+    after = re.sub(r"^\r?\n", "", after, count=1)
+    # The install puts a blank line in front of its block.
+    if re.search(r"\n\r?\n$", before):
+        before = re.sub(r"\r?\n$", "", before, count=1)
+    return before + after
+
+
+# ---- Record ----------------------------------------------------------------
+
+
+def record(existed, ours, created):
+    for p in existed + ours:
+        if p not in FILES:
+            die(f"{p} isn't a factory file")
+    for p in created:
+        if p not in BLOCKS:
+            die(f"--created takes {', '.join(BLOCKS)}, not {p}")
+    path = REPO / MANIFEST
+    previous = json.loads(path.read_text()) if path.exists() else {"files": {}, "existed": [], "blocks": {}}
+    existed = sorted(set(existed) | set(previous["existed"]))
+    files = {}
+    for p in FILES:
+        if p in existed:
+            continue
+        if not is_plain(REPO / p):
+            die(f"{p} is missing or a symlink; finish the install first")
+        known = p in previous["files"] or p in ours
+        if not known and git("cat-file", "-e", f"HEAD:{p}").returncode == 0:
+            die(f"{p} was committed before this install. If it was the project's own file, pass "
+                f"--existed {p}; if it came from an earlier install of the factory, pass --ours {p}")
+        files[p] = digest((REPO / p).read_bytes())
+    blocks = {}
+    for name in BLOCKS:
+        found = find_block(name)
+        if found:
+            text, start, end = found
+            was_created = name in created or previous["blocks"].get(name, {}).get("created", False)
+            blocks[name] = {"block": digest(text[start:end].encode()), "file": digest(text.encode()),
+                            "created": was_created}
+    if ".gitignore" not in blocks:
+        die(".gitignore has no block between the software-factory markers")
+    if not {"AGENTS.md", "CLAUDE.md"} & set(blocks):
+        die("neither AGENTS.md nor CLAUDE.md has a block between the software-factory markers")
+    path.write_text(json.dumps({"files": files, "existed": existed, "blocks": blocks}, indent=2) + "\n")
+    print(f"recorded {len(files)} files and the blocks in {', '.join(blocks)} in {MANIFEST}")
+
+
+# ---- Plan ------------------------------------------------------------------
+
+
+class Plan:
+    def __init__(self):
+        self.remove = []  # (what, function)
+        self.keep = []    # (what, why)
+        self.folders = set()  # removed afterwards when empty
+
+    def delete(self, rel, note=""):
+        path = REPO / rel
+        self.remove.append((rel + note, path.unlink))
+        folder = path.parent
+        while folder != REPO:
+            self.folders.add(folder)
+            folder = folder.parent
+
+
+def job_folders():
+    """Folders in factory/jobs/ that the factory made: their job.json names them."""
+    if not JOBS.is_dir() or JOBS.resolve() != JOBS:
+        return
+    for d in sorted(JOBS.iterdir()):
+        if d.is_dir() and not d.is_symlink() and JOB_ID.fullmatch(d.name) and is_plain(d / "job.json"):
+            try:
+                job = json.loads((d / "job.json").read_text())
+            except ValueError:
+                continue
+            if isinstance(job, dict) and job.get("id") == d.name:
+                yield d, job
+
+
+def nfc(path):
+    """macOS can hand out an accented path decomposed (e + accent) while git
+    stores it composed (é). Compare both in the composed form."""
+    return unicodedata.normalize("NFC", str(path))
+
+
+def worktrees():
+    """path → branch of every registered git worktree."""
+    out, path = {}, None
+    for line in git("worktree", "list", "--porcelain").stdout.splitlines():
+        if line.startswith("worktree "):
+            path = nfc(line[len("worktree "):])
+            out[path] = None
+        elif line.startswith("branch refs/heads/"):
+            out[path] = line[len("branch refs/heads/"):]
+    return out
+
+
+def on_origin(branch):
+    """True when every commit of the branch is on a branch of origin."""
+    res = git("rev-list", "--count", f"refs/heads/{branch}", "--not", "--remotes=origin")
+    return res.returncode == 0 and res.stdout.strip() == "0"
+
+
+def plan_git(plan, job_id, trees):
+    """The job's worktree and local branch. True when its worktree stays."""
+    rel, branch = f".worktrees/{job_id}", f"factory/{job_id}"
+    path = REPO / rel
+    stays = False
+    if nfc(path) in trees:
+        status = git("status", "--porcelain", "--untracked-files=all", cwd=path)
+        if trees[nfc(path)] != branch:
+            why = f"it isn't on {branch} any more"
+        elif status.returncode != 0 or status.stdout.strip():
+            why = "it has uncommitted or untracked files"
+        else:
+            why = None
+        if why:
+            plan.keep.append((rel + "/", why))
+            stays = True
+        else:
+            plan.remove.append((rel + "/ (git worktree)", lambda: git_or_die("worktree", "remove", str(path))))
+            plan.folders.add(REPO / ".worktrees")
+    elif path.exists():
+        plan.keep.append((rel + "/", "it isn't a git worktree"))
+        stays = True
+    if not stays and git("show-ref", "--verify", "--quiet", f"refs/heads/{branch}").returncode == 0:
+        if branch in trees.values() and trees.get(nfc(path)) != branch:
+            plan.keep.append((f"branch {branch}", "it is checked out somewhere else"))
+        elif on_origin(branch):
+            plan.remove.append((f"branch {branch} (local; its commits are on origin)",
+                                lambda: git_or_die("branch", "-D", branch)))
+        else:
+            plan.keep.append((f"branch {branch}", "it has commits that aren't on origin"))
+    return stays
+
+
+def git_or_die(*args):
+    res = git(*args)
+    if res.returncode != 0:
+        raise OSError(f"`git {' '.join(args)}` failed: {res.stderr.strip()}")
+
+
+def make_plan(manifest, delete_modified, abandon):
+    plan = Plan()
+
+    # Runtime state
+    jobs = list(job_folders())
+    running = [d.name for d, job in jobs if job.get("stage") in ACTIVE]
+    if running and not abandon:
+        die(f"jobs are still running: {', '.join(running)}. Finish them, or stop the Claude Code session that runs "
+            "them and pass --abandon-jobs. Their pushed branches and PRs stay on GitHub")
+    trees = worktrees()
+    worktree_stays = False
+    for d, _ in jobs:
+        worktree_stays |= plan_git(plan, d.name, trees)
+        for f in sorted(d.rglob("*")):
+            rel = f.relative_to(d).as_posix()
+            if JOB_FILE.fullmatch(rel) and is_plain(f):
+                plan.delete(f.relative_to(REPO).as_posix())
+            elif JOB_FOLDER.fullmatch(rel) and f.is_dir() and not f.is_symlink():
+                plan.folders.add(f)
+    if (REPO / ".worktrees").is_dir():
+        known = {d.name for d, _ in jobs} | {BASE_TREE}
+        base = REPO / ".worktrees" / BASE_TREE
+        if nfc(base) in trees:
+            if git("status", "--porcelain", cwd=base).stdout.strip():
+                plan.keep.append((f".worktrees/{BASE_TREE}/", "it has uncommitted or untracked files"))
+                worktree_stays = True
+            else:
+                plan.remove.append((f".worktrees/{BASE_TREE}/ (git worktree)",
+                                    lambda: git_or_die("worktree", "remove", str(base))))
+                plan.folders.add(REPO / ".worktrees")
+        elif base.exists():
+            plan.keep.append((f".worktrees/{BASE_TREE}/", "it isn't a git worktree"))
+            worktree_stays = True
+        for path in sorted((REPO / ".worktrees").iterdir()):
+            if path.name not in known:
+                plan.keep.append((f".worktrees/{path.name}", "it belongs to no factory job"))
+                worktree_stays = True
+    for name in JOBS_FILES:
+        if is_plain(JOBS / name):
+            plan.delete(f"factory/jobs/{name}")
+
+    # Blocks in shared files
+    for name, was in manifest["blocks"].items():
+        if name not in BLOCKS or not (REPO / name).is_file():
+            continue
+        found = find_block(name)
+        if not found:
+            plan.keep.append((name, "the factory's block or its markers are gone"))
+            continue
+        text, start, end = found
+        if digest(text[start:end].encode()) != was["block"] and not delete_modified:
+            plan.keep.append((f"{name}: the software-factory block", "edited since the install"))
+        elif name == ".gitignore" and worktree_stays:
+            plan.keep.append((f"{name}: the software-factory block", "it still ignores a worktree that stays"))
+        else:
+            rest = without_block(text, start, end)
+            untouched = digest(text.encode()) == was["file"]
+            if was["created"] and is_plain(REPO / name) and (untouched or not rest.strip()):
+                plan.delete(name, " (created by the install)")
+            else:
+                plan.remove.append((f"{name}: only the software-factory block",
+                                    lambda p=REPO / name, t=rest: p.write_bytes(t.encode())))
+
+    # The factory's own files, this script last
+    for p in manifest["existed"]:
+        plan.keep.append((p, "the project had this file before the install"))
+    for p in FILES:
+        if p not in manifest["files"] or not (REPO / p).exists():
+            continue
+        if not is_plain(REPO / p):
+            plan.keep.append((p, "it is a symlink or inside one"))
+        elif digest((REPO / p).read_bytes()) == manifest["files"][p]:
+            plan.delete(p)
+        elif delete_modified:
+            plan.delete(p, " (edited since the install)")
+        else:
+            plan.keep.append((p, "edited since the install; --delete-modified removes it"))
+    plan.delete(MANIFEST)
+    return plan
+
+
+def leftovers(plan):
+    """Files in the factory's folders that this script doesn't know: the user's."""
+    gone = {what.split(" (")[0] for what, _ in plan.remove}
+    kept = {what for what, _ in plan.keep}
+    out = []
+    for root in (".claude/skills/factory", "factory"):
+        base = REPO / root
+        if base.is_dir() and not base.is_symlink():
+            for f in sorted(base.rglob("*")):
+                rel = f.relative_to(REPO).as_posix()
+                if (f.is_symlink() or not f.is_dir()) and rel not in gone and rel not in kept:
+                    out.append(rel)
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 usage=argparse.SUPPRESS)
+    for flag in ("--yes", "--delete-modified", "--abandon-jobs", "--record"):
+        ap.add_argument(flag, action="store_true", help=argparse.SUPPRESS)
+    for flag in ("--existed", "--ours", "--created"):
+        ap.add_argument(flag, nargs="+", default=[], action="extend", help=argparse.SUPPRESS)
+    args = ap.parse_args()
+
+    top = git("rev-parse", "--show-toplevel")
+    if top.returncode != 0 or Path(top.stdout.strip()).resolve() != REPO:
+        die(f"{REPO} isn't the root of a git repo")
+    if not (REPO / ".git").is_dir():
+        die("run this from the main checkout, not from a worktree")
+    if args.record:
+        if args.yes or args.delete_modified or args.abandon_jobs:
+            die("--record only records")
+        return record(args.existed, args.ours, args.created)
+    if args.existed or args.ours or args.created:
+        die("--existed, --ours and --created go with --record")
+    if not is_plain(REPO / MANIFEST):
+        die(f"{MANIFEST} is missing, so there is no record of what the install created. Nothing was removed")
+
+    plan = make_plan(json.loads((REPO / MANIFEST).read_text()), args.delete_modified, args.abandon_jobs)
+    yours = leftovers(plan)
+    print("Removed:" if args.yes else "Would remove:")
+    failed = []
+    for what, do in plan.remove:
+        if args.yes:
+            try:
+                do()
+            except OSError as e:
+                failed.append((what, e))
+                continue
+        print(f"  - {what}")
+    if args.yes:
+        for folder in sorted(plan.folders, key=lambda p: len(p.parts), reverse=True):
+            if folder.is_dir() and not folder.is_symlink() and not any(folder.iterdir()):
+                folder.rmdir()
+    if plan.keep or yours:
+        print("\nStays:" if args.yes else "\nWould stay:")
+        for what, why in plan.keep:
+            print(f"  - {what}: {why}")
+        for rel in yours:
+            print(f"  - {rel}: not created by the install")
+    if failed:
+        print("\nFailed:")
+        for what, e in failed:
+            print(f"  - {what}: {e}")
+    if args.yes:
+        print("\nNothing was committed. Review with `git status`, then commit the removal."
+              "\nGitHub is untouched: issues, PRs, pushed factory/* branches and the factory's labels"
+              "\nare still there.")
+    else:
+        print("\nNothing was removed. Run factory/bin/uninstall with the same options plus --yes to do it.")
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()
