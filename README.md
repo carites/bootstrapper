@@ -30,7 +30,7 @@ Open Claude Code in your project, or in an empty folder, and paste:
 ```text
 Install this software factory in this project. Read INSTALL.md in the repository and follow it:
 
-<URL of this repository, or the path of a local clone>
+https://github.com/carites/bootstrapper
 ```
 
 You need Claude Code 2.1.304 or later, `python3` 3.10 or later, and an

@@ -4,9 +4,10 @@ You are a coding agent installing this factory into the user's project, or
 starting a new one with it. Copy what's generic, adapt what's repo-specific,
 verify it, and report. Work in the project's root.
 
-The source is the repository or folder this file came from. Call it `SRC` below:
-the path of a local clone, or `https://raw.githubusercontent.com/<owner>/<repo>/main`.
-If that repository is private, clone it to a temporary folder and use the path.
+The source is <https://github.com/carites/bootstrapper>. Read its files whole, with
+`curl -fsSL https://raw.githubusercontent.com/carites/bootstrapper/main/<path>`: a
+tool that summarizes web pages drops details you need. If the user gave you the path
+of a local clone instead, use that.
 
 ## 0. Check the project
 
@@ -76,6 +77,7 @@ factory/dashboard.html
 ```
 
 ```bash
+SRC=https://raw.githubusercontent.com/carites/bootstrapper/main  # or the path of a local clone
 for f in <the paths above>; do
   mkdir -p "$(dirname "$f")"
   case "$SRC" in
@@ -162,7 +164,8 @@ Each job works in its own git worktree, a full checkout of the repo at
 read `.gitignore` sees those copies too; exclude `.worktrees/` in its config.
 
 To remove the factory: `factory/bin/uninstall` shows what would go,
-`factory/bin/uninstall --yes` does it.
+`factory/bin/uninstall --yes` does it. It comes from
+https://github.com/carites/bootstrapper, which explains how it works.
 <!-- software-factory:end -->
 ```
 
